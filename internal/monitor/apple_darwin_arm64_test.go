@@ -35,6 +35,9 @@ func TestAppleGPURates(t *testing.T) {
 	} {
 		var g GPU
 		g.addRates([]channel{{ticks: tc.ticks}}, prev, clock, 1)
+		if g.Power.Valid {
+			t.Errorf("%s: %v W without an energy counter", tc.name, g.Power)
+		}
 		if !tc.valid {
 			if g.Util.Valid || g.Details.GraphicsMHz.Valid {
 				t.Errorf("%s: got %v%% at %v MHz, want no values", tc.name, g.Util, g.Details.GraphicsMHz)
@@ -283,10 +286,18 @@ func TestAppleLiveGPU(t *testing.T) {
 	}
 }
 
+// The sandbox hides the GPU and every IOReport channel, as in a virtual machine.
 func TestAppleWithoutGPU(t *testing.T) {
+	if os.Getenv("MJTOP_TEST_SANDBOX") == "" {
+		cmd := exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny iokit-get-properties)", os.Args[0], "-test.run=^TestAppleWithoutGPU$")
+		cmd.Env = append(os.Environ(), "MJTOP_TEST_SANDBOX=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
 	s := New()
 	defer s.Close()
-	s.gpu = GPU{} // As in a virtual machine.
 	s.Sample(Options{})
 	spin(100 * time.Millisecond)
 	snap := s.Sample(Options{})

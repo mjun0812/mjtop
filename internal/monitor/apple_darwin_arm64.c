@@ -100,9 +100,9 @@ apple_t *apple_open(void) {
 static void add_channels(CFMutableDictionaryRef *wanted, CFStringRef group, CFStringRef subgroup, CFStringRef suffix) {
 	CFMutableDictionaryRef found = IOReportCopyChannelsInGroup(group, subgroup, 0, 0, 0);
 	if (!found) return;
-	CFArrayRef channels = CFDictionaryGetValue(found, CFSTR("IOReportChannels"));
+	CFArrayRef channels = CFDictionaryGetValue(found, CFSTR("IOReportChannels")); // NULL on a Mac without the group.
 	CFMutableArrayRef kept = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-	for (CFIndex i = 0; i < CFArrayGetCount(channels); i++) {
+	for (CFIndex i = 0; channels && i < CFArrayGetCount(channels); i++) {
 		CFDictionaryRef channel = CFArrayGetValueAtIndex(channels, i);
 		if (!suffix || CFStringHasSuffix(IOReportChannelGetChannelName(channel), suffix)) CFArrayAppendValue(kept, channel);
 	}

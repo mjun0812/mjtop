@@ -203,17 +203,17 @@ func (s *AppleSampler) readChannels(report C.int32_t, names *C.names_t) []channe
 }
 
 func (g *GPU) addRates(cur, prev []channel, clock stateClock, elapsed float64) {
-	if len(cur) == 0 || len(prev) != len(cur) {
+	if len(prev) != len(cur) {
 		return
 	}
-	var nanojoules int64
 	for i, c := range cur {
 		if len(c.ticks) > 0 {
 			g.Util, g.Details.GraphicsMHz = clock.since(c.ticks, prev[i].ticks)
+			continue
 		}
-		nanojoules += c.nanojoules - prev[i].nanojoules
+		watts := float64(c.nanojoules-prev[i].nanojoules) / 1e9 / elapsed
+		g.Power = Num(g.Power.Value + watts)
 	}
-	g.Power = Num(float64(nanojoules) / 1e9 / elapsed)
 }
 
 // since returns the share of time spent on work and the average clock during that time.
