@@ -1,0 +1,23 @@
+# Development
+
+## Build
+
+Use Go 1.25 or later. Copy the resulting binary to the Linux host and run `./mjtop`.
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o mjtop .
+```
+
+## Update the NVIDIA driver table
+
+```sh
+git clone --bare https://github.com/NVIDIA/open-gpu-kernel-modules.git ../nvidia.git  # First time only
+git -C ../nvidia.git fetch --tags origin
+python3 tools/nvidia-abi/generate.py ../nvidia.git
+```
+
+Rebuild mjtop after updating the table.
+
+## Release
+
+Push a tag such as `v1.2.3` to publish the Linux binary and its checksum after CI passes.
