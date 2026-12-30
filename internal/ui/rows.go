@@ -42,6 +42,7 @@ const (
 	userOrder     column = "USER"
 	vramOrder     column = "GPU-MEM"
 	smOrder       column = "%SM"
+	gpuTimeOrder  column = "GPU%"
 	bwOrder       column = "%GMBW"
 	cpuOrder      column = "CPU%"
 	ramOrder      column = "MEM%"
@@ -57,10 +58,16 @@ const (
 )
 
 func (t *table) columns() []column {
-	if t.host {
+	switch {
+	case t.mac && t.host:
+		return []column{pidOrder, userOrder, niceOrder, resOrder, cpuOrder, ramOrder, cpuTimeOrder, commandOrder}
+	case t.mac:
+		return []column{pidOrder, userOrder, vramOrder, gpuTimeOrder, cpuOrder, ramOrder, timeOrder, commandOrder}
+	case t.host:
 		return []column{pidOrder, userOrder, priorityOrder, niceOrder, virtOrder, resOrder, shrOrder, stateOrder, cpuOrder, ramOrder, cpuTimeOrder, commandOrder}
+	default:
+		return []column{gpuOrder, pidOrder, userOrder, vramOrder, smOrder, bwOrder, cpuOrder, ramOrder, timeOrder, commandOrder}
 	}
-	return []column{gpuOrder, pidOrder, userOrder, vramOrder, smOrder, bwOrder, cpuOrder, ramOrder, timeOrder, commandOrder}
 }
 
 func (t *table) rebuild(s monitor.Snapshot) {
@@ -236,13 +243,13 @@ func compareIdentity(a, b *row) int {
 }
 
 func (r *processRow) metric(order column) monitor.Metric {
-	if r.gpuFields == nil && (order == vramOrder || order == smOrder || order == bwOrder) {
+	if r.gpuFields == nil && (order == vramOrder || order == smOrder || order == gpuTimeOrder || order == bwOrder) {
 		return monitor.Metric{}
 	}
 	switch order {
 	case vramOrder:
 		return r.Memory
-	case smOrder:
+	case smOrder, gpuTimeOrder:
 		return r.SM
 	case bwOrder:
 		return r.Bandwidth

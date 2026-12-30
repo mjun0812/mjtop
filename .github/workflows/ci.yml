@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+
 jobs:
   linux:
     name: Test and build (Linux x86-64)
@@ -46,21 +49,49 @@ jobs:
           GOOS: linux
           GOARCH: amd64
         run: |
-          version=dev
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            version="$GITHUB_REF_NAME"
-          fi
-          go build -trimpath -ldflags="-s -w -X mjtop/internal/ui.Version=$version" -o mjtop-linux-amd64 .
-          test "$(./mjtop-linux-amd64 --version)" = "mjtop $version"
-          sha256sum mjtop-linux-amd64 > SHA256SUMS
+          go build -trimpath -ldflags="-s -w -X mjtop/internal/ui.Version=$VERSION" -o mjtop-linux-amd64 .
+          test "$(./mjtop-linux-amd64 --version)" = "mjtop $VERSION"
 
       - name: Save the tested binary for publication
         if: github.ref_type == 'tag'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mjtop-linux-amd64
-          path: |
-            mjtop-linux-amd64
-            SHA256SUMS
+          path: mjtop-linux-amd64
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    name: Test and build (macOS arm64)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      # The oldest version that Go 1.26 supports. Without this, the binary
+      # would need at least the version that the runner's SDK is for.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and test the collector
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build and verify the release binary
+        run: |
+          go build -trimpath -ldflags="-s -w -X mjtop/internal/ui.Version=$VERSION" -o mjtop-darwin-arm64 .
+          test "$(./mjtop-darwin-arm64 --version)" = "mjtop $VERSION"
+
+      - name: Save the tested binary for publication
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mjtop-darwin-arm64
+          path: mjtop-darwin-arm64
           if-no-files-found: error
           retention-days: 1

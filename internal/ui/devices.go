@@ -24,6 +24,9 @@ func (v *view) devices(c canvas, y int, small, full, graph bool) (int, bool) {
 		c.put(0, y, c.w, "MJTOP  "+message, yellow)
 		return y + 1, false
 	}
+	if v.mac {
+		return v.macDevice(c, y, small, graph)
+	}
 	if small {
 		count := min(len(gpus), max(1, c.h-y-10))
 		v.gpuTop = min(max(0, v.gpuTop), len(gpus)-count)
@@ -144,12 +147,13 @@ func (v *view) headerStats(c canvas, x, y int, full bool) bool {
 		text  string
 		style tcell.Style
 	}
+	counts := []part{{"Tasks: ", cyan}, {tasks, cyan.Bold(true)}, {", ", cyan}, {threads, green.Bold(true)}, {" thr", cyan}}
+	if !v.mac {
+		counts = append(counts, part{", ", cyan}, part{kernel, green.Bold(true)}, part{" kthr; ", cyan},
+			part{value(h.Running, "%.0f"), green.Bold(true)}, part{" running", cyan})
+	}
 	lines := [...][]part{
-		{
-			{"Tasks: ", cyan}, {tasks, cyan.Bold(true)}, {", ", cyan},
-			{threads, green.Bold(true)}, {" thr, ", cyan}, {kernel, green.Bold(true)},
-			{" kthr; ", cyan}, {value(h.Running, "%.0f"), green.Bold(true)}, {" running", cyan},
-		},
+		counts,
 		{
 			{"Load average: ", cyan}, {value(h.Load[0], "%.2f"), bold.Foreground(tcell.ColorSilver)},
 			{" ", cyan}, {value(h.Load[1], "%.2f"), cyan.Bold(true)}, {" " + value(h.Load[2], "%.2f"), cyan},

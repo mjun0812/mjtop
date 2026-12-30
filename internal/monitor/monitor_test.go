@@ -140,12 +140,6 @@ func TestMemoryMissingAndZero(t *testing.T) {
 	}
 }
 
-func TestClockTicks(t *testing.T) {
-	if hz := clockTicks(); hz <= 0 {
-		t.Fatalf("invalid clock tick rate: %v", hz)
-	}
-}
-
 func TestUtilization(t *testing.T) {
 	if utilization(0) != Num(0) || utilization(100) != Num(100) || utilization(101).Valid || utilization(math.MaxUint32).Valid {
 		t.Fatal("GPU utilization must distinguish 0–100% from missing data")

@@ -1,10 +1,9 @@
-// Package monitor samples Linux and NVIDIA GPUs. Each snapshot owns its maps and slices.
+// Package monitor samples processes, CPUs and GPUs, on Linux with NVIDIA GPUs and on
+// Macs with Apple Silicon. Each snapshot owns its maps and slices.
 package monitor
 
 import (
 	"bytes"
-	"os"
-	"os/user"
 	"time"
 )
 
@@ -28,6 +27,7 @@ func (m Memory) Percent() Metric {
 type GPU struct {
 	Details                                       GPUDetails
 	Index                                         int
+	Cores                                         int // Only known for an Apple GPU.
 	Name, Bus, Persistence, Mode                  string
 	Util, FanRPM, Temp, PState, Power, Limit, ECC Metric
 	Memory                                        Memory
@@ -35,6 +35,7 @@ type GPU struct {
 }
 
 // GPUDetails holds the extra measurements available with the ioctl collector.
+// An Apple GPU only has GraphicsMHz.
 // Clocks are in MHz. TX and RX are decimal MB/s from the GPU's perspective.
 type GPUDetails struct {
 	GraphicsMHz, MemoryMHz, VideoMHz Metric
@@ -52,7 +53,7 @@ func utilization(v uint32) Metric {
 }
 
 type Core struct {
-	ID           int // Linux logical CPU number, starting at zero.
+	ID           int // Logical CPU number, starting at zero.
 	Usage, MHz   Metric
 	Nice, System float64 // Shares of the sampling interval, in percent.
 }
@@ -96,7 +97,7 @@ type Sampler struct {
 	*gpuSource
 	root, username, hostname string
 	cpuDir, tctlPath         string
-	users                    map[uint32]string
+	users                    userNames
 	hz                       float64
 	hostBuf                  bytes.Buffer
 	pids                     []int
@@ -107,23 +108,6 @@ type Sampler struct {
 	prevTicks                map[int]*procTicks
 	statLimit                int
 	scan                     uint64
-}
-
-func New() *Sampler {
-	host, _ := os.Hostname()
-	s := &Sampler{
-		root: "/proc", hostname: host, users: make(map[uint32]string),
-		gpuSource: &gpuSource{},
-		hz:        clockTicks(),
-		cpuDir:    "/sys/devices/system/cpu",
-		statLimit: statCacheLimit(),
-	}
-	s.tctlPath = findTctl("/sys/class/hwmon", s.cpuDir)
-	if u, err := user.Current(); err == nil {
-		s.username = u.Username
-	}
-	s.gpuSource.init()
-	return s
 }
 
 type CoreDetails struct {

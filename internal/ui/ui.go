@@ -2,6 +2,7 @@
 package ui
 
 import (
+	"runtime"
 	"slices"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 )
 
 type view struct {
+	mac            bool
 	painted        []bool
 	snap           monitor.Snapshot
 	history        history
@@ -24,6 +26,7 @@ type view struct {
 }
 
 type table struct {
+	mac                    bool
 	host, tree, searching  bool
 	query, savedQuery      string
 	order                  column
@@ -75,6 +78,9 @@ func Run(screen InteractiveScreen) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	v := newView()
+	if runtime.GOOS == "darwin" {
+		v = newMacView()
+	}
 	pending := requests
 	var options monitor.Options
 	var spare monitor.Buffers

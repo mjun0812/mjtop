@@ -14,10 +14,6 @@ func main() {
 		fmt.Println("mjtop", ui.Version)
 		return
 	}
-	if runtime.GOOS != "linux" {
-		fmt.Fprintln(os.Stderr, "mjtop requires Linux with /proc")
-		os.Exit(1)
-	}
 	// Sampling and drawing are the only CPU-bound tasks. Avoid scaling GC
 	// workers to the entire server when monitoring a many-core machine.
 	if os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 2 {

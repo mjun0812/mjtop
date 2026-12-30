@@ -2,10 +2,18 @@
 
 ## Build
 
-Use the Go version specified in [go.mod](../go.mod) or later. Copy the resulting binary to the Linux host and run `./mjtop`.
+Use the Go version specified in [go.mod](../go.mod) or later.
+
+For Linux, build on any system, copy the resulting binary to the Linux host and run `./mjtop`.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o mjtop .
+```
+
+For macOS, build on a Mac with Apple Silicon and the Xcode Command Line Tools. The collector calls system libraries through cgo.
+
+```sh
+go build -trimpath -o mjtop .
 ```
 
 ## Update the NVIDIA driver table
@@ -20,4 +28,4 @@ Rebuild mjtop after updating the table.
 
 ## Release
 
-Push a tag such as `v1.2.3` to publish the Linux binary and its checksum after CI passes.
+Push a tag such as `v1.2.3` to publish the Linux and macOS binaries and their checksums after CI passes.
