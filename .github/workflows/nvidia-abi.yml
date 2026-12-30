@@ -1,0 +1,31 @@
+name: Check NVIDIA driver ABI
+on:
+  schedule:
+    - cron: "23 22 * * 0"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/nvidia-abi.yml"
+      - "tools/nvidia-abi/**"
+      - "internal/monitor/**"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test the Linux collector
+        run: CGO_ENABLED=0 go test ./...
+      - name: Fetch all upstream driver releases
+        run: git clone --bare https://github.com/NVIDIA/open-gpu-kernel-modules.git "$RUNNER_TEMP/nvidia.git"
+      - name: Check the generated layouts against release headers
+        run: python3 tools/nvidia-abi/generate.py "$RUNNER_TEMP/nvidia.git" --check

@@ -1,0 +1,599 @@
+package ui
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/uniseg"
+
+	"mjtop/internal/monitor"
+)
+
+const (
+	processHeaderRows = 2
+	processGap        = 1
+)
+
+func (v *view) hasGPUWarning() bool {
+	return v.snap.GPUProcessError != "" && len(v.gpu.rows) > 0
+}
+
+func (v *view) processes(c canvas, y int) {
+	room := c.h - y - processHeaderRows - 1 // Keep the footer.
+	partial := room > 2 && v.hasGPUWarning()
+	if partial {
+		room--
+	}
+	gap := 0
+	if room >= 2+processGap {
+		gap = processGap
+		room -= gap
+	}
+	// Keep at least a third for the host. An idle GPU needs just one row.
+	v.gpu.page = min(max(1, len(v.gpu.rows)), max(1, room*2/3))
+	v.host.page = max(1, room-v.gpu.page)
+
+	y = v.processTable(c, y, &v.gpu)
+	if partial {
+		c.put(0, y, c.w, "! "+v.snap.GPUProcessError, yellow)
+		y++
+	}
+	v.processTable(c, y+gap, &v.host)
+}
+
+func (v *view) processTable(c canvas, y int, t *table) int {
+	t.headerY, t.width = y, c.w
+	widths := t.widths(c.w)
+	v.processLine(c, y, t, widths, -1)
+	y++
+	t.top = min(t.top, max(0, len(t.rows)-t.page))
+	if t.cursor < 0 {
+		t.top = 0
+	} else {
+		t.top = max(t.cursor-t.page+1, min(t.top, t.cursor))
+	}
+	end := min(len(t.rows), t.top+t.page)
+	t.endY = min(c.h-1, y+end-t.top) // Exclude messages, gaps and the footer.
+	if len(t.rows) == 0 {
+		c.put(0, y, c.w, t.emptyMessage(v.snap), plain)
+		return y + 1
+	}
+	for i := t.top; i < end; i++ {
+		v.processLine(c, y, t, widths, i)
+		y++
+	}
+	return y
+}
+
+func (t *table) columnAt(x int) column {
+	cols := t.columns()
+	for i, w := range t.widths(t.width) {
+		if w == 0 {
+			continue
+		}
+		if x <= w { // The trailing cell can hold the sort arrow.
+			return cols[i]
+		}
+		x -= w + 1
+	}
+	return commandOrder
+}
+
+func (t *table) emptyMessage(s monitor.Snapshot) string {
+	switch {
+	case !t.host && s.GPUProcessError != "":
+		return s.GPUProcessError
+	case t.query != "":
+		return "No matching processes"
+	case t.host && s.HostProcessError != "":
+		return s.HostProcessError
+	case t.host:
+		return "No visible processes"
+	case s.GPUError != "" || len(s.GPUs) == 0:
+		return "GPU list unavailable"
+	default:
+		return "No running processes found"
+	}
+}
+
+func (t *table) direction() string {
+	desc := true
+	switch t.order {
+	case gpuOrder, pidOrder, userOrder, priorityOrder, niceOrder, stateOrder, commandOrder:
+		desc = false
+	}
+	if desc != t.reverse {
+		return "▽"
+	}
+	return "△"
+}
+
+func (t *table) widths(w int) []int {
+	const pid = 7
+	user, cpu, mem := 5, 5, 4
+	switch {
+	case w >= 100:
+		user, cpu, mem = 10, 6, 5
+	case w >= 78:
+		user = 7
+	case w >= 55:
+		user = 6
+	case w < 36:
+		user = 0
+	}
+	if t.host {
+		var pri, nice, virt, res, shr, cpuTime int
+		if w >= 46 {
+			res = 5
+		}
+		if w >= 55 {
+			cpuTime = 8
+		}
+		if w >= 67 {
+			virt, shr = 5, 5
+		}
+		if w >= 78 {
+			pri, nice = 4, 3
+		}
+		if w >= 100 {
+			virt, res, shr, cpuTime = 6, 6, 6, 9
+		}
+		return []int{pid, user, pri, nice, virt, res, shr, 2, cpu, mem, cpuTime}
+	}
+
+	// Reserve GPU, VRAM and SM before adding shared metrics and elapsed time.
+	vram, sm, bw, age := 5, 3, 0, 0
+	switch {
+	case w >= 67:
+		vram, sm, bw, age = 8, 4, 6, 6
+	case w >= 63:
+		vram, bw, age = 8, 5, 6
+	case w >= 60:
+		vram, bw, age = 6, 5, 5
+	case w >= 53:
+		vram, age = 6, 5
+	case w < 41:
+		sm, cpu, mem = 4, 0, 0
+	case w < 46:
+		mem = 0
+	}
+	return []int{3, pid, user, vram, sm, bw, cpu, mem, age}
+}
+
+func (v *view) processLine(c canvas, y int, t *table, widths []int, i int) {
+	header := i < 0
+	selected := !header && t == v.focus && i == t.cursor
+	base := plain
+	switch {
+	case selected:
+		base = highlight
+	case header && t.host:
+		base = hostHeader
+	case header:
+		base = gpuHeader
+	}
+	if base != plain {
+		// Include the gaps, the command's trailing spaces and wide-cell tails.
+		c.fill(0, y, c.w, ' ', base)
+	}
+	var r processRow
+	if !header {
+		r.row = t.rows[i]
+		p := v.snap.Processes[r.row.PID]
+		r.Process = &p
+	}
+	x := 0
+	cols := t.columns()
+	for j, w := range widths {
+		if w == 0 {
+			continue
+		}
+		col := cols[j]
+		start := x
+		x += w + 1
+		if header {
+			label := string(col)
+			if col == vramOrder && w < 7 {
+				label = "VRAM"
+			}
+			// Reserve the arrow even when unsorted. The padding keeps the
+			// table's background, including when the arrow uses the gap.
+			if col != userOrder {
+				start += max(0, w-len(label)-1)
+			}
+			style := base
+			if col == t.order {
+				label += t.direction()
+				style = highlight
+			}
+			c.put(start, y, x-start, label, style)
+			continue
+		}
+		text := r.field(col, w)
+		if col != userOrder {
+			text = right(text, w)
+		}
+		if !selected && (col == virtOrder || col == resOrder || col == shrOrder || col == cpuTimeOrder) {
+			c.hostNumber(start, y, col, text)
+			continue
+		}
+		style := base
+		if !selected {
+			style = r.fieldStyle(col, v.snap.User)
+		}
+		c.put(start, y, w, text, style)
+	}
+	if header {
+		label := string(commandOrder)
+		if t.order == commandOrder {
+			if c.w-x <= len(label) {
+				label = "Cmd"[:min(3, max(0, c.w-x-1))]
+			}
+			label += t.direction()
+			base = highlight
+		}
+		c.put(x, y, c.w-x, label, base)
+		return
+	}
+	t.command(c, x, y, &r, base)
+}
+
+func (r *processRow) fieldStyle(col column, user string) tcell.Style {
+	switch col {
+	case gpuOrder:
+		if r.gpu < 0 {
+			return dim
+		}
+		return r.color
+	case vramOrder, smOrder, bwOrder, timeOrder:
+		if !r.metric(col).Valid {
+			return dim
+		}
+	case userOrder:
+		if r.Elevated {
+			return magenta
+		}
+		if r.User != user {
+			return gray
+		}
+	case niceOrder:
+		switch {
+		case r.Nice < 0:
+			return red
+		case r.Nice > 0:
+			return green
+		default:
+			return gray
+		}
+	case stateOrder:
+		switch r.State {
+		case "R", "U", "t":
+			return green
+		case "D", "B", "T", "Z", "X":
+			return red.Bold(true)
+		case "S", "I", "Q", "W":
+			return gray
+		}
+	case cpuOrder, ramOrder:
+		m := r.metric(col)
+		if !m.Valid || m.Value < 0.05 {
+			return gray
+		}
+		if m.Value >= 99.9 {
+			return cyan
+		}
+	}
+	return plain
+}
+
+// The strings here are right-aligned ASCII. The thousands group has the
+// color of the next unit, and decimal places have the previous unit's color.
+func (c canvas) hostNumber(x, y int, col column, text string) {
+	write := func(n int, style tcell.Style) {
+		c.put(x, y, n, text[:n], style)
+		x += n
+		text = text[n:]
+	}
+	if strings.HasSuffix(text, "N/A") {
+		write(len(text), gray)
+		return
+	}
+	if col == cpuTimeOrder {
+		for {
+			i := strings.IndexAny(text, "ydh")
+			if i < 0 {
+				write(len(text), plain)
+				return
+			}
+			switch text[i] {
+			case 'y':
+				write(i+1, red.Bold(true))
+			case 'd':
+				write(i+1, green)
+			case 'h':
+				write(i+1, cyan)
+			}
+		}
+	}
+	unit := strings.IndexByte("MGTP", text[len(text)-1]) + 1
+	colors := [...]tcell.Style{plain, cyan, green, red.Bold(true)}
+	style := colors[min(unit, 3)]
+	if dot := strings.IndexByte(text, '.'); dot >= 0 {
+		write(dot, style)
+		write(len(text)-1, colors[min(unit-1, 3)])
+	} else {
+		tail := 3
+		if unit > 0 {
+			tail++ // include the suffix
+		}
+		if len(strings.TrimLeft(text, " ")) > tail {
+			write(len(text)-tail, colors[min(unit+1, 3)])
+		}
+	}
+	write(len(text), style)
+}
+
+func (t *table) command(c canvas, x, y int, r *processRow, base tcell.Style) {
+	width := c.w - x
+	// Keep the executable visible even in deep trees.
+	var prefix []rune
+	if t.tree {
+		var buf [32]rune
+		prefix = r.treePrefix(buf[:0], width-5)
+	}
+	tree := string(prefix)
+	cmd := known(r.Command)
+	argv0, _, _ := strings.Cut(cmd, " ")
+	name := strings.LastIndexByte(argv0, '/') + 1
+	if available := width - len(prefix); name > 0 && len(argv0) > available && uniseg.StringWidth(argv0) > available {
+		cmd = cmd[name:]
+		argv0 = argv0[name:]
+		name = 0
+	}
+	cmd = tree + cmd
+	start := 0
+	if t.pan > 0 {
+		g := uniseg.NewGraphemes(cmd)
+		offset := min(t.pan, uniseg.StringWidth(cmd)-width)
+		for n := 0; n < offset && g.Next(); {
+			n += g.Width()
+			_, start = g.Positions()
+		}
+	}
+	if base == highlight {
+		c.put(x, y, width, cmd[start:], base)
+		return
+	}
+	if r.KernelThread {
+		base = green
+	}
+	c.put(x, y, width, cmd[start:], base)
+	if start < len(tree) {
+		c.put(x, y, width, tree[start:], cyan)
+	}
+	// Ordinary paths, basenames and arguments all use the terminal default.
+	// Only a deleted executable or mapped library changes the basename.
+	if !r.ExeDeleted && !r.LibDeleted {
+		return
+	}
+	left, end := max(start, len(tree)+name), len(tree)+len(argv0)
+	if left < end {
+		style := yellow.Bold(true)
+		if r.ExeDeleted {
+			style = red.Bold(true)
+		}
+		skip := uniseg.StringWidth(cmd[start:left])
+		c.put(x+skip, y, width-skip, cmd[left:end], style)
+	}
+}
+
+func (r *processRow) field(col column, w int) string {
+	if r.gpu < 0 && (col == gpuOrder || col == vramOrder || col == smOrder || col == bwOrder) {
+		return "-"
+	}
+	switch col {
+	case priorityOrder:
+		return strconv.Itoa(r.Priority)
+	case niceOrder:
+		return strconv.Itoa(r.Nice)
+	case stateOrder:
+		return r.State
+	case virtOrder, resOrder, shrOrder:
+		return processMemory(r.metric(col))
+	case cpuTimeOrder:
+		if !r.CPUTime.Valid {
+			return "N/A"
+		}
+		cs := int(math.Round(100 * r.CPUTime.Value))
+		sec := cs / 100
+		days := sec / 86400
+		switch {
+		case days >= 365:
+			return fmt.Sprintf("%dy%03dd", days/365, days%365)
+		case days >= 10:
+			return fmt.Sprintf("%dd%02dh", days, sec/3600%24)
+		case days > 0:
+			return fmt.Sprintf("%dd%02dh%02dm", days, sec/3600%24, sec/60%60)
+		case sec >= 3600:
+			return fmt.Sprintf("%dh%02d:%02d", sec/3600, sec/60%60, sec%60)
+		default:
+			return fmt.Sprintf("%d:%02d.%02d", sec/60, sec%60, cs%100)
+		}
+	case gpuOrder:
+		return strconv.Itoa(r.gpu)
+	case pidOrder:
+		return strconv.Itoa(r.row.PID)
+	case userOrder:
+		return known(r.User)
+	case vramOrder:
+		s := bytesText(r.Memory, false)
+		if len(s) > w {
+			return bytesText(r.Memory, true)
+		}
+		return s
+	case smOrder, bwOrder:
+		return value(r.metric(col), "%.0f")
+	case timeOrder:
+		if !r.Age.Valid {
+			return "N/A"
+		}
+		t := int(r.Age.Value)
+		if t >= 86400 {
+			if len(strconv.Itoa(t/86400))+4 > w {
+				return fmt.Sprintf("%dd", t/86400)
+			}
+			return fmt.Sprintf("%dd%02dh", t/86400, t/3600%24)
+		}
+		if t >= 3600 {
+			return fmt.Sprintf("%dh%02dm", t/3600, t/60%60)
+		}
+		return fmt.Sprintf("%02d:%02d", t/60, t%60)
+	default:
+		m := r.metric(col)
+		if !m.Valid {
+			return "N/A"
+		}
+		if m.Value == 0 {
+			return "0.0"
+		}
+		s := strconv.FormatFloat(m.Value, 'f', 1, 64)
+		if len(s) > w {
+			return strconv.FormatFloat(m.Value, 'f', 0, 64)
+		}
+		return s
+	}
+}
+
+func processMemory(m monitor.Metric) string {
+	if !m.Valid {
+		return "N/A"
+	}
+	kib := int64(m.Value) / 1024
+	if kib < 100000 {
+		return strconv.FormatInt(kib, 10)
+	}
+	// Fit the same five-character field as htop, truncating at the unit boundary.
+	units := "MGTP"
+	hundredths := kib * 100 / 1024
+	for hundredths >= 10000*100 && len(units) > 1 {
+		hundredths /= 1024
+		units = units[1:]
+	}
+	switch {
+	case hundredths < 1000:
+		return fmt.Sprintf("%d.%02d%c", hundredths/100, hundredths%100, units[0])
+	case hundredths < 10000:
+		return fmt.Sprintf("%d.%d%c", hundredths/100, hundredths/10%10, units[0])
+	default:
+		return strconv.FormatInt(hundredths/100, 10) + units[:1]
+	}
+}
+
+func (v *view) footer(c canvas) {
+	y := c.h - 1
+	c.put(0, y, c.w, strings.Repeat(" ", c.w), highlight)
+	active, target, other := "▶ GPU", "All", &v.host
+	if v.focus.host {
+		active, target, other = "▶ All", "GPU", &v.gpu
+	}
+	if v.focus.searching {
+		prompt := active + " Find: " + v.focus.query
+		c.put(0, y, c.w, prompt, highlight)
+		c.ShowCursor(min(c.w-1, uniseg.StringWidth(prompt)), y)
+		return
+	}
+
+	// Keep Tab and Quit even when the current filter is long.
+	status := clip(active+v.focus.status(c.w), max(5, c.w-17))
+	c.put(0, y, c.w, status, highlight)
+	x := uniseg.StringWidth(status) + 2
+	room := c.w - x - len("Tab All  q Quit")
+	if info := other.status(c.w); room >= uniseg.StringWidth(info)+8 {
+		target += info
+		room -= uniseg.StringWidth(info)
+	}
+	keys := []string{"Tab", target}
+	if room >= 33 {
+		keys = append(keys, ",.", "Sort")
+	}
+	if room >= 16 {
+		keys = append(keys, "/", "Find")
+	}
+	if room >= 24 {
+		keys = append(keys, "t", "Tree")
+	}
+	if room >= 51 {
+		keys = append(keys, "I", "Invert", "←→", "Cmd")
+	}
+	if room >= 8 {
+		keys = append(keys, "h", "Help")
+	}
+	keys = append(keys, "q", "Quit")
+	for i := 0; i < len(keys); i += 2 {
+		c.put(x, y, c.w, keys[i], plain)
+		x += uniseg.StringWidth(keys[i]) + 1
+		c.put(x, y, c.w, keys[i+1], highlight)
+		x += uniseg.StringWidth(keys[i+1]) + 2
+	}
+}
+
+func (t *table) status(width int) string {
+	var info string
+	if width >= 79 {
+		info = fmt.Sprintf(" (%d)", len(t.rows))
+	}
+	if t.tree {
+		info += " Tree"
+	}
+	// A resize can hide the sort column without changing the order.
+	widths := t.widths(width)
+	if t.order != commandOrder && widths[slices.Index(t.columns(), t.order)] == 0 {
+		info += " " + string(t.order) + t.direction()
+	}
+	if t.query != "" {
+		info += " /" + t.query
+	}
+	return info
+}
+
+func (c canvas) help() {
+	lines := []string{
+		"MJTOP  ·  read-only",
+		"CPU cores → GPU → All processes",
+		"Tab       Focus GPU / all processes",
+		"▶         Active table in footer",
+		"TIME      Elapsed    TIME+  CPU time",
+		"↑ ↓ j k   Select process",
+		"PgUp/Dn   Move one page",
+		"Home End  First / last",
+		"← →       Scroll command",
+		", . F6    Previous / next sort",
+		"I         Reverse sort",
+		"Click     Sort/reverse header, pick row",
+		"Wheel     Scroll 3 rows under pointer",
+		"/ F3      Filter PID, user, command",
+		"Enter     Keep filter",
+		"Esc       Cancel / clear filter",
+		"t F5      Tree with ancestors",
+		"Space     Fold / unfold branch",
+		"a f c     Auto / full / compact",
+		"[ ]       Page GPUs on short screens",
+		"r         Refresh",
+		"N/A       No sample   -  No GPU",
+		"q F10 Ctrl-C   Quit",
+	}
+	for i, line := range lines {
+		if i >= c.h-1 {
+			break
+		}
+		c.put(1, i, c.w-1, line, plain)
+		if i == 0 {
+			c.put(1, i, c.w-1, line, magenta)
+		}
+	}
+	c.put(1, c.h-1, c.w-1, "Any key: back    q: quit", cyan)
+}
