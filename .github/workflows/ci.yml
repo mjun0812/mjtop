@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Test and build (Linux x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting and dependencies
+        run: |
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            echo "$unformatted"
+            exit 1
+          fi
+          go mod tidy -diff
+          go mod verify
+
+      - name: Vet the collector and optional GPU checks
+        run: CGO_ENABLED=0 go vet -tags smicheck ./...
+
+      - name: Run tests
+        run: |
+          CGO_ENABLED=0 go test ./...
+          go test -race ./...
+
+      - name: Build and verify the release binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          version=dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          fi
+          go build -trimpath -ldflags="-s -w -X mjtop/internal/ui.Version=$version" -o mjtop-linux-amd64 .
+          test "$(./mjtop-linux-amd64 --version)" = "mjtop $version"
+          sha256sum mjtop-linux-amd64 > SHA256SUMS
+
+      - name: Save the tested binary for publication
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mjtop-linux-amd64
+          path: |
+            mjtop-linux-amd64
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
