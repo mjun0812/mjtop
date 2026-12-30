@@ -395,7 +395,7 @@ usage_t apple_usage(apple_t *a, int32_t pid) {
 		resident = info.pti_resident_size;
 	} else if (read_ledger(pid, entries)) {
 		// Only root can read the task info of another user's process. The CPU
-		// time here is usually a few percent low, but 14% for WindowServer.
+		// time here is usually a few percent low, and 8% to 14% for WindowServer.
 		ticks = entries[a->ledger.cpu_time].balance;
 		resident = entries[a->ledger.phys_mem].balance;
 	} else {
