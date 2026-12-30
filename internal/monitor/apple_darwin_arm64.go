@@ -168,7 +168,10 @@ func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64) {
 	if n := C.apple_fans(s.c, (*C.double)(&fans[0]), C.MAX_SENSORS); n > 0 {
 		g.FanRPM = Num(slices.Max(fans[:n]))
 	}
-	g.Memory = Memory{Used: Num(float64(C.apple_gpu_memory(s.c))), Total: Num(s.ram)}
+	g.Memory.Total = Num(s.ram)
+	if used := C.apple_gpu_memory(s.c); used >= 0 {
+		g.Memory.Used = Num(float64(used))
+	}
 
 	clients := s.readClients()
 	g.Clients = gpuShares(clients, s.prevClients, elapsed)
@@ -303,7 +306,7 @@ func (s *AppleSampler) readHost(snap *Snapshot) {
 		cpus[n].system += cpus[i].system
 		cpus[n].idle += cpus[i].idle
 	}
-	if s.prevCPUs == nil {
+	if len(s.prevCPUs) != len(cpus) {
 		s.prevCPUs = cpus // Without any elapsed time, usage stays unavailable.
 	}
 	h.Cores = h.Cores[:0]
@@ -339,7 +342,7 @@ func (s *AppleSampler) readCoreClocks(cores []Core, want bool) {
 		return
 	}
 	channels := s.readChannels(C.CORE_REPORT, nil)
-	if len(channels) == len(s.prevCores) {
+	if len(channels) == len(s.prevCores) && len(channels) == len(cores) {
 		for i, c := range channels {
 			_, cores[i].MHz = s.coreClocks[i].since(c.ticks, s.prevCores[i].ticks)
 		}

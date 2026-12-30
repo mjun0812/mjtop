@@ -70,7 +70,7 @@ int32_t apple_hid_gpu_temps(apple_t *a, double *out, int32_t max);
 int32_t apple_fans(apple_t *a, double *out, int32_t max);
 int32_t apple_cpus(apple_t *a, cpu_t *out, int32_t max);
 
-uint64_t apple_gpu_memory(apple_t *a);
+int64_t apple_gpu_memory(apple_t *a); // -1 if unknown.
 uint64_t apple_memory_used(apple_t *a);
 counts_t apple_counts(apple_t *a);
 usage_t apple_usage(apple_t *a, int32_t pid);

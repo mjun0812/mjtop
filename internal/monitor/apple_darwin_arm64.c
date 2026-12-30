@@ -212,8 +212,8 @@ static CFTypeRef property(io_registry_entry_t entry, CFStringRef key) {
 	return IORegistryEntryCreateCFProperty(entry, key, NULL, 0);
 }
 
-static int64_t integer(CFDictionaryRef from, CFStringRef key) {
-	int64_t n = 0;
+static int64_t integer(CFDictionaryRef from, CFStringRef key, int64_t missing) {
+	int64_t n = missing;
 	CFNumberRef value = CFDictionaryGetValue(from, key);
 	if (value) CFNumberGetValue(value, kCFNumberSInt64Type, &n);
 	return n;
@@ -243,7 +243,7 @@ void apple_chip(apple_t *a, chip_t *out) {
 	if (!a->gpu || IORegistryEntryCreateCFProperties(a->gpu, &gpu, NULL, 0) != KERN_SUCCESS) return;
 	CFStringRef model = CFDictionaryGetValue(gpu, CFSTR("model"));
 	if (model) CFStringGetCString(model, out->gpu, sizeof out->gpu, kCFStringEncodingUTF8);
-	out->gpu_cores = integer(gpu, CFSTR("gpu-core-count"));
+	out->gpu_cores = integer(gpu, CFSTR("gpu-core-count"), 0);
 	CFRelease(gpu);
 }
 
@@ -307,7 +307,7 @@ int32_t apple_clients(apple_t *a, client_t *out, int32_t max) {
 		if (CFArrayGetCount(queues) > 0 && count < max && sscanf(text, "pid %d", &client.pid) == 1) {
 			IORegistryEntryGetRegistryEntryID(child, &client.id);
 			for (CFIndex i = 0; i < CFArrayGetCount(queues); i++) {
-				client.nanoseconds += integer(CFArrayGetValueAtIndex(queues, i), CFSTR("accumulatedGPUTime"));
+				client.nanoseconds += integer(CFArrayGetValueAtIndex(queues, i), CFSTR("accumulatedGPUTime"), 0);
 			}
 			out[count++] = client;
 		}
@@ -358,10 +358,10 @@ int32_t apple_cpus(apple_t *a, cpu_t *out, int32_t max) {
 	return count;
 }
 
-uint64_t apple_gpu_memory(apple_t *a) {
+int64_t apple_gpu_memory(apple_t *a) {
 	CFDictionaryRef statistics = property(a->gpu, CFSTR("PerformanceStatistics"));
-	if (!statistics) return 0;
-	uint64_t used = integer(statistics, CFSTR("In use system memory"));
+	if (!statistics) return -1;
+	int64_t used = integer(statistics, CFSTR("In use system memory"), -1);
 	CFRelease(statistics);
 	return used;
 }

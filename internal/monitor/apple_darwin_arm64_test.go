@@ -150,15 +150,24 @@ func TestAppleGPUTemperature(t *testing.T) {
 }
 
 func TestAppleCommandLine(t *testing.T) {
-	for _, tc := range []struct{ name, data, want string }{
-		{"arguments", "\x03\x00\x00\x00/opt/bin/python3\x00\x00\x00\x00\x00python3\x00train 学習.py\x00--batch=8\x00HOME=/Users/me\x00", "python3 train 学習.py --batch=8"},
-		{"control characters", "\x02\x00\x00\x00/bin/sh\x00\x00sh\x00a\tb\nc\x1b[2J\x00", "sh a b c [2J"},
-		{"title written over the arguments", "\x03\x00\x00\x00/bin/srv\x00srv: idle\x00\x00\x00HOME=/\x00", "srv: idle"},
-		{"no arguments", "\x00\x00\x00\x00/usr/libexec/helper\x00\x00\x00HOME=/\x00", "/usr/libexec/helper"},
+	for _, tc := range []struct {
+		name             string
+		count            byte
+		path, rest, want string
+	}{
+		{"arguments", 3, "/opt/bin/python3", "python3\x00train 学習.py\x00--batch=8\x00HOME=/Users/me\x00", "python3 train 学習.py --batch=8"},
+		{"control characters", 2, "/bin/sh", "sh\x00a\tb\nc\x1b[2J\x00", "sh a b c [2J"},
+		{"title written over the arguments", 3, "/bin/srv", "srv: idle\x00\x00\x00HOME=/\x00", "srv: idle"},
+		{"empty first argument", 3, "/bin/cat", "\x00left\x00right\x00HOME=/\x00", " left right"},
+		{"no arguments", 0, "/usr/libexec/helper", "HOME=/\x00", "/usr/libexec/helper"},
 	} {
-		if got := commandLine([]byte(tc.data)); got != tc.want {
+		padding := strings.Repeat("\x00", 8-len(tc.path)%8)
+		if got := commandLine([]byte(string(rune(tc.count)) + "\x00\x00\x00" + tc.path + padding + tc.rest)); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
+	}
+	if got := commandLine([]byte("\x01\x00\x00\x00overwritten")); got != "overwritten" {
+		t.Errorf("a record that the process wrote over: %q", got)
 	}
 }
 
@@ -237,6 +246,24 @@ func TestAppleLiveHost(t *testing.T) {
 	}
 }
 
+func TestAppleMissingCPUs(t *testing.T) {
+	s := New()
+	defer s.Close()
+	s.prevCPUs = make([]cpuTimes, 1) // Only the total, without any CPU.
+	var snap Snapshot
+	s.readHost(&snap)
+	if len(snap.Host.Cores) != runtime.NumCPU() || snap.Host.CPU.Valid {
+		t.Errorf("%d CPUs at %v after a sample without any", len(snap.Host.Cores), snap.Host.CPU)
+	}
+	spin(100 * time.Millisecond)
+	if s.readHost(&snap); !snap.Host.CPU.Valid {
+		t.Error("CPU usage did not come back")
+	}
+	for range 2 { // The second call has earlier counters to compare with.
+		s.readCoreClocks(nil, true)
+	}
+}
+
 func TestAppleLiveGPU(t *testing.T) {
 	s := New()
 	defer s.Close()
@@ -286,14 +313,36 @@ func TestAppleLiveGPU(t *testing.T) {
 	}
 }
 
-// The sandbox hides the GPU and every IOReport channel, as in a virtual machine.
+// inSandbox runs the test again in a process under the rule. It returns true in that process.
+func inSandbox(t *testing.T, rule string) bool {
+	if os.Getenv("MJTOP_TEST_SANDBOX") != "" {
+		return true
+	}
+	cmd := exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"+rule, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "MJTOP_TEST_SANDBOX=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return false
+}
+
+func TestAppleWithoutGPUMemory(t *testing.T) {
+	if !inSandbox(t, `(deny iokit-get-properties (iokit-property "PerformanceStatistics"))`) {
+		return
+	}
+	s := New()
+	defer s.Close()
+	if s.gpu.Name == "" {
+		t.Skip("no Apple GPU")
+	}
+	if m := s.Sample(Options{}).GPUs[0].Memory; m.Used.Valid || !m.Total.Valid {
+		t.Errorf("GPU memory without its statistics: %+v", m)
+	}
+}
+
+// Without any properties there is no GPU and no IOReport channel, as in a virtual machine.
 func TestAppleWithoutGPU(t *testing.T) {
-	if os.Getenv("MJTOP_TEST_SANDBOX") == "" {
-		cmd := exec.Command("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny iokit-get-properties)", os.Args[0], "-test.run=^TestAppleWithoutGPU$")
-		cmd.Env = append(os.Environ(), "MJTOP_TEST_SANDBOX=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v\n%s", err, out)
-		}
+	if !inSandbox(t, "(deny iokit-get-properties)") {
 		return
 	}
 	s := New()

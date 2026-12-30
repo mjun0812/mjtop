@@ -93,11 +93,12 @@ func readCommand(pid int, comm string, path []byte) string {
 }
 
 // commandLine joins the arguments in a KERN_PROCARGS2 record. It holds the argument count, the
-// path of the executable, padding, the arguments and the environment, all separated by NULs.
+// path of the executable, the arguments and the environment. A NUL ends each string. More NULs
+// extend the path to a multiple of 8 bytes, so any NULs after that are empty arguments.
 func commandLine(record []byte) string {
 	count := binary.LittleEndian.Uint32(record)
-	path, args, _ := bytes.Cut(record[4:], []byte{0})
-	args = bytes.TrimLeft(args, "\x00")
+	path, _, _ := bytes.Cut(record[4:], []byte{0})
+	args := record[min(len(record), 4+(len(path)/8+1)*8):] // The process can write over its record.
 	end := 0
 	for range count {
 		n := bytes.IndexByte(args[end:], 0)

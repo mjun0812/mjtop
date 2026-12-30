@@ -199,14 +199,17 @@ func TestMacUnavailableValues(t *testing.T) {
 
 	g := &f.GPUs[0]
 	g.Util, g.Power, g.Temp, g.FanRPM, g.Details.GraphicsMHz = monitor.Metric{}, monitor.Metric{}, monitor.Metric{}, monitor.Metric{}, monitor.Metric{}
+	g.Memory.Used = monitor.Metric{}
 	g.Clients = map[int]monitor.Client{411: {Memory: monitor.Num(697 << 20)}}
 	text := render(t, s, macView(f), 120, 44)
 	if !strings.Contains(text, " N/A MHz  N/A W  N/A │") {
 		t.Errorf("missing values should read N/A\n%s", text)
 	}
-	_, util := findLine(t, text, "│ UTL")
-	if panel := strings.Split(util, "│")[1]; strings.Join(strings.Fields(panel), " ") != "UTL N/A" {
-		t.Errorf("utilization without a value: %q", panel)
+	for label, want := range map[string]string{"│ UTL": "UTL N/A", "│ MEM": "MEM N/A / 32.00GiB N/A"} {
+		_, line := findLine(t, text, label)
+		if panel := strings.Split(line, "│")[1]; strings.Join(strings.Fields(panel), " ") != want {
+			t.Errorf("a bar without a value: %q", panel)
+		}
 	}
 	if gpu, _ := macTables(t, text); !strings.Contains(strings.Join(strings.Fields(gpu[1]), " "), "411 _windowser 697.0MiB N/A 30.4") {
 		t.Errorf("GPU process without a share: %q", gpu[1])
