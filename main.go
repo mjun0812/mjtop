@@ -10,6 +10,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("mjtop", ui.Version)
+		return
+	}
 	if runtime.GOOS != "linux" {
 		fmt.Fprintln(os.Stderr, "mjtop requires Linux with /proc")
 		os.Exit(1)

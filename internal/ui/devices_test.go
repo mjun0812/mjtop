@@ -10,6 +10,22 @@ import (
 	"mjtop/internal/monitor"
 )
 
+func TestReleaseVersionFitsHeader(t *testing.T) {
+	original := Version
+	t.Cleanup(func() { Version = original })
+	Version = "v2026.12.31"
+	screen := simulation(t)
+	v := newView()
+	v.update(fixture())
+	for _, width := range []int{60, 150} {
+		text := render(t, screen, v, width, 42)
+		_, header := findLine(t, text, "Driver Version:")
+		if !strings.Contains(header, "580.65.06") || strings.Contains(header, Version) != (width == 150) {
+			t.Errorf("%d columns: %s", width, header)
+		}
+	}
+}
+
 func TestGPUDetailsLayout(t *testing.T) {
 	screen := simulation(t)
 	for _, tc := range []struct{ w, devices, cores int }{{148, 2, 32}, {165, 8, 256}, {181, 1, 32}, {181, 8, 256}} {

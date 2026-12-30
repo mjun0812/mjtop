@@ -10,6 +10,9 @@ import (
 	"mjtop/internal/monitor"
 )
 
+// Version is set from the release tag at link time.
+var Version = "dev"
+
 func (v *view) devices(c canvas, y int, small, full, graph bool) (int, bool) {
 	s := v.snap
 	gpus := s.GPUs
@@ -63,7 +66,12 @@ func (v *view) devices(c canvas, y int, small, full, graph bool) (int, bool) {
 	driver := known(s.Driver)
 	version := sides("MJTOP", "Driver "+driver+"  ioctl", w-4)
 	if w >= 60 {
-		version = sides("MJTOP  0.1", fmt.Sprintf("Driver Version: %s    GPUs: %d  ioctl", driver, len(gpus)), w-4)
+		title := "MJTOP  " + Version
+		info := fmt.Sprintf("Driver Version: %s    GPUs: %d  ioctl", driver, len(gpus))
+		if len(title)+len(info) >= w-4 {
+			title = "MJTOP"
+		}
+		version = sides(title, info, w-4)
 	}
 	c.rule(y, "╒═╤╕", w-2)
 	c.line(y+1, []int{w - 2}, []string{version}, plain)
