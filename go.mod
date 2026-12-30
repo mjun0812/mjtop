@@ -1,11 +1,11 @@
 module mjtop
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/gdamore/tcell/v2 v2.13.10
 	github.com/rivo/uniseg v0.4.7
-	golang.org/x/sys v0.38.0
+	golang.org/x/sys v0.51.0
 )
 
 require (

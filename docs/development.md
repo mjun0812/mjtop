@@ -2,7 +2,7 @@
 
 ## Build
 
-Use Go 1.25 or later. Copy the resulting binary to the Linux host and run `./mjtop`.
+Use the Go version specified in [go.mod](../go.mod) or later. Copy the resulting binary to the Linux host and run `./mjtop`.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o mjtop .
