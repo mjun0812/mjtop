@@ -36,6 +36,7 @@ type AppleSampler struct {
 
 	// Scratch space for the next read. Snapshots and previous counters own their data.
 	procBuf, commandBuf      []byte
+	usageBuf                 []C.usage_t
 	netBuf                   []byte
 	spareChannels            []channel
 	channelBuf               [C.MAX_CHANNELS]C.channel_t

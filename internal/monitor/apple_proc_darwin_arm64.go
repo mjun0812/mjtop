@@ -9,7 +9,7 @@ import "C"
 import (
 	"bytes"
 	"encoding/binary"
-	"os"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -44,7 +44,8 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 	if options.GPUFields&ProcessCommand != 0 && len(snap.GPUs) > 0 {
 		clients = snap.GPUs[0].Clients
 	}
-	euid := uint32(os.Geteuid())
+	s.usageBuf = slices.Grow(s.usageBuf[:0], len(list))[:len(list)]
+	C.apple_usages(s.c, unsafe.Pointer(unsafe.SliceData(s.procBuf)), C.int32_t(len(list)), C.bool(snap.IO != nil), unsafe.SliceData(s.usageBuf))
 	s.scan++
 	for i := range list {
 		info := &list[i]
@@ -61,17 +62,17 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 			s.procs[pid] = t
 		}
 		uid := info.Eproc.Ucred.Uid
-		canInspect := euid == 0 || euid == uid
+		usage := &s.usageBuf[i]
 		if _, gpuClient := clients[pid]; !same || t.comm != comm || allCommands || gpuClient || options.VisiblePIDs[pid] {
 			t.comm = comm
-			t.command = s.readCommand(pid, t, canInspect)
+			t.command = s.readCommand(pid, t, bool(usage.can_inspect))
 		}
 		p := Process{
 			PID: pid, PPID: int(info.Eproc.Ppid), Start: t.start, Nice: int(info.Proc.P_nice),
 			User: s.users.lookup(uid), Command: t.command,
 			Age: Num(snap.Time.Sub(time.Unix(0, start)).Seconds()),
 		}
-		if usage := C.apple_usage(s.c, C.int32_t(pid), C.bool(canInspect)); usage.ok {
+		if usage.ok {
 			p.CPUTime = Num(float64(usage.cpu_nanoseconds) / 1e9)
 			if t.cpuTime.Valid && p.CPUTime.Value >= t.cpuTime.Value {
 				p.CPU = Num(100 * (p.CPUTime.Value - t.cpuTime.Value) / elapsed)
@@ -80,10 +81,8 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 			p.RAM = Num(100 * p.Resident.Value / s.ram)
 		}
 		t.cpuTime, t.seen = p.CPUTime, s.scan
-		if snap.IO != nil && canInspect {
-			if disk := C.apple_disk(C.int32_t(pid)); disk.ok {
-				snap.IO[pid] = Transfer{In: uint64(disk.read), Out: uint64(disk.written)}
-			}
+		if usage.disk_ok {
+			snap.IO[pid] = Transfer{In: uint64(usage.read), Out: uint64(usage.written)}
 		}
 		snap.Processes[pid] = p
 	}

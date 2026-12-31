@@ -236,6 +236,27 @@ func TestAppleLiveProcesses(t *testing.T) {
 	}
 }
 
+func TestAppleProcessCountersAcrossTabs(t *testing.T) {
+	s := New()
+	defer s.Close()
+	pid := os.Getpid()
+	before := s.Sample(Options{})
+	spin(50 * time.Millisecond)
+	disk := s.Sample(Options{View: IOView})
+	after := s.Sample(Options{})
+	if _, ok := disk.IO[pid]; !ok || before.IO != nil || after.IO != nil {
+		t.Fatal("expected disk counters only on the I/O tab")
+	}
+	p := disk.Processes[pid]
+	if !p.CPU.Valid || p.CPU.Value <= 0 || !p.Resident.Valid || p.Resident.Value <= 0 {
+		t.Fatalf("missing process counters on the I/O tab: %+v", p)
+	}
+	if !after.Processes[pid].CPU.Valid || p.CPUTime.Value < before.Processes[pid].CPUTime.Value+0.01 ||
+		p.CPUTime.Value > after.Processes[pid].CPUTime.Value {
+		t.Fatalf("CPU time across tabs: %v, %v, %v", before.Processes[pid].CPUTime, p.CPUTime, after.Processes[pid].CPUTime)
+	}
+}
+
 func TestAppleLiveHost(t *testing.T) {
 	s := New()
 	defer s.Close()

@@ -21,18 +21,72 @@ func (s *Sampler) readHost(snap *Snapshot) {
 		return readProcFile(&s.hostBuf, s.root+"/"+file)
 	}
 	h := &snap.Host
-	s.readCPUs(read("stat"), h)
+	stat := read("stat")
+	s.readCPUs(stat, h)
+	s.forks = forkCount(stat)
 	h.RAM, h.Swap = parseMemory(read("meminfo"))
 	uptime, _, _ := bytes.Cut(read("uptime"), []byte(" "))
 	h.Uptime = decimal(string(uptime))
-	i := 0
-	for v := range bytes.FieldsSeq(read("loadavg")) {
-		h.Load[i] = decimal(string(v))
-		i++
-		if i == len(h.Load) {
-			break
+	var load [5][]byte
+	firstFields(read("loadavg"), load[:])
+	for i := range h.Load {
+		h.Load[i] = decimal(string(load[i]))
+	}
+	_, total, _ := bytes.Cut(load[3], []byte("/"))
+	s.threads, _ = procUint(total)
+	s.lastPID, _ = strconv.Atoi(string(load[4]))
+	s.procMount.check(s.root, &s.hostBuf)
+	if s.procMount.restricted {
+		s.resume = pidCursor{}
+		s.lastPID = 0
+	}
+}
+
+func forkCount(stat []byte) uint64 {
+	_, rest, _ := bytes.Cut(stat, []byte("\nprocesses "))
+	field, _, _ := bytes.Cut(rest, []byte("\n"))
+	n, _ := procUint(field)
+	return n
+}
+
+type procMount struct {
+	file       *os.File
+	restricted bool
+}
+
+// A previously opened descriptor can outlive visibility under hidepid.
+// Also avoid counting threads against separately mounted host counters.
+func (m *procMount) check(root string, buf *bytes.Buffer) {
+	if m.file != nil {
+		// /proc/self/mounts signals POLLPRI when the mount table changes.
+		poll := []unix.PollFd{{Fd: int32(m.file.Fd()), Events: unix.POLLPRI}}
+		if n, err := unix.Poll(poll, 0); err == nil && n == 0 {
+			return
+		}
+		m.file.Close()
+	}
+	m.restricted = true
+	m.file, _ = os.Open(root + "/self/mounts")
+	if m.file == nil {
+		return
+	}
+	found := false
+	for line := range bytes.Lines(readContents(buf, int(m.file.Fd()))) {
+		var fields [4][]byte
+		if !firstFields(line, fields[:]) {
+			return
+		}
+		switch string(fields[1]) {
+		case root + "/stat", root + "/loadavg":
+			return
+		case root:
+			if found || string(fields[2]) != "proc" || bytes.Contains(fields[3], []byte("hidepid=")) {
+				return
+			}
+			found = true
 		}
 	}
+	m.restricted = !found
 }
 
 func parseMemory(data []byte) (Memory, Memory) {
@@ -79,22 +133,25 @@ func decimal(str string) Metric {
 const ioDenied = -2
 
 type procTicks struct {
-	start, ticks, seen uint64
+	seen, sampled      uint64
+	start, ticks       uint64
 	dir, comm, command string
 	fd, ioFD           int
+	raw                []byte
+	last               statRecord
 	*procMetadata
 }
 
 // Kernel threads without a user address space need none of these fields.
 type procMetadata struct {
-	stack     uint64
-	cmdFD     int
-	user      string
-	shared    Metric
-	nextCheck int64
-	details   ProcessDetails
-	hasMemory bool
-	fresh     ProcessFields
+	stack          uint64
+	cmdFD, statmFD int
+	user           string
+	shared         Metric
+	nextCheck      int64
+	details        ProcessDetails
+	hasMemory      bool
+	fresh          ProcessFields
 }
 
 // Leave ample descriptors for GPU devices, the terminal and short-lived reads.
@@ -112,6 +169,12 @@ func (s *Sampler) closeProcFiles() {
 		t.close()
 	}
 	s.prevTicks = nil
+	s.resume = pidCursor{}
+	s.pids = nil
+	if s.procMount.file != nil {
+		s.procMount.file.Close()
+		s.procMount = procMount{}
+	}
 }
 
 func (t *procTicks) close() {
@@ -126,9 +189,17 @@ func (t *procTicks) close() {
 
 func (t *procTicks) dropMetadata() {
 	if t.procMetadata != nil {
-		t.closeCommand()
+		t.closeMetadataFiles()
+		t.procMetadata = nil
 	}
-	t.procMetadata = nil
+}
+
+func (t *procTicks) closeMetadataFiles() {
+	t.closeCommand()
+	if t.statmFD >= 0 {
+		syscall.Close(t.statmFD)
+		t.statmFD = -1
+	}
 }
 
 func (t *procTicks) closeCommand() {
@@ -138,18 +209,32 @@ func (t *procTicks) closeCommand() {
 	}
 }
 
-// Read every top-level entry on every sample. Reuse the scratch space for
-// /proc/stat and parse numeric names without allocating one string per PID.
+type pidCursor struct {
+	index  int
+	offset int64
+}
+
 func (s *Sampler) processIDs() ([]int, error) {
+	return s.listPIDs(pidCursor{})
+}
+
+func (s *Sampler) listPIDs(from pidCursor) ([]int, error) {
 	root, err := os.Open(s.root)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
+	pos := from.offset
+	if pos != 0 {
+		if _, err := root.Seek(pos, 0); err != nil {
+			return nil, err
+		}
+	}
+	s.resume = from
 	s.hostBuf.Reset()
 	s.hostBuf.Grow(min(128<<10, max(8<<10, 32*len(s.prevTicks))))
 	buf := s.hostBuf.AvailableBuffer()
-	ids := s.pids[:0]
+	ids := s.pids[:from.index]
 	for {
 		n, err := syscall.ReadDirent(int(root.Fd()), buf[:cap(buf)])
 		if err == syscall.EINTR {
@@ -168,11 +253,19 @@ func (s *Sampler) processIDs() ([]int, error) {
 		for entries := buf[:n]; len(entries) > 0; {
 			size := binary.NativeEndian.Uint16(entries[reclen:])
 			id, _, _ := bytes.Cut(entries[name:size], []byte{0})
+			// Both Linux d_off and Darwin d_seekoff precede d_reclen.
+			at := pos
+			pos = int64(binary.NativeEndian.Uint64(entries[reclen-8:]))
 			entries = entries[size:]
 			if len(id) == 0 || id[0] < '0' || id[0] > '9' {
 				continue
 			}
 			if pid, err := strconv.Atoi(string(id)); err == nil {
+				// Resume near the allocation cursor, using the kernel's
+				// directory cookie. This is a hint, not a bound on new PIDs.
+				if pid <= s.lastPID {
+					s.resume = pidCursor{len(ids), at}
+				}
 				ids = append(ids, pid)
 			}
 		}
@@ -182,15 +275,14 @@ func (s *Sampler) processIDs() ([]int, error) {
 }
 
 func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
-	pids, err := s.processIDs()
+	s.scan++
+	var stat [4096]byte
+	pids, err := s.sampleStats(stat[:], options.Force)
 	if err != nil {
 		snap.HostProcessError = "Cannot read /proc"
 		snap.Processes = nil
 		s.closeProcFiles()
 		return
-	}
-	if s.prevTicks == nil {
-		s.prevTicks = make(map[int]*procTicks, len(pids))
 	}
 	if snap.Processes == nil {
 		snap.Processes = make(map[int]Process, len(pids))
@@ -202,23 +294,28 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 	if options.Force || options.VisiblePIDs == nil {
 		hostFields = allProcessFields
 	}
-	var stat [4096]byte
 	var kernelUser string
 	elapsed := snap.Time.Sub(s.prevTime).Seconds()
 	now, previous := snap.Time.Unix(), s.prevTime.Unix()
-	s.scan++
-	for _, pid := range pids {
+	// Drop exited PIDs from the saved prefix, keeping its directory cookie.
+	prefix := s.resume.index
+	s.resume.index = 0
+	s.pids = pids[:0]
+	for i, pid := range pids {
 		t := s.prevTicks[pid]
-		if t == nil {
-			t = &procTicks{dir: s.root + "/" + strconv.Itoa(pid), fd: -1, ioFD: -1}
-			s.prevTicks[pid] = t
-		}
-		rec, ok := parseStat(t.readStat(stat[:], s.statLimit))
-		if !ok {
+		if t == nil || t.sampled != s.scan {
 			continue
 		}
-		p := rec.Process
-		p.PID = pid
+		s.pids = append(s.pids, pid)
+		if i < prefix {
+			s.resume.index++
+		}
+		rec := &t.last
+		p := Process{
+			PID: pid, PPID: rec.ppid, Start: rec.start, State: rec.state,
+			Priority: rec.priority, Nice: rec.nice, KernelThread: rec.kernelThread,
+			Virtual: Num(float64(rec.virtual)), Resident: rec.resident,
+		}
 		if p.KernelThread {
 			snap.Host.KernelThreads++
 		} else {
@@ -258,18 +355,20 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 			changed := nameChanged || t.procMetadata == nil || t.stack != rec.stack || t.hasMemory != hasMemory
 			if changed {
 				t.dropMetadata()
-				t.procMetadata = &procMetadata{stack: rec.stack, hasMemory: hasMemory, cmdFD: -1}
+				t.procMetadata = &procMetadata{stack: rec.stack, hasMemory: hasMemory, cmdFD: -1, statmFD: -1}
 			}
 			shown := options.VisiblePIDs[pid]
 			requested := hostFields
 			if shown {
 				requested = allProcessFields
 			}
-			// Keep cmdline open only for rows read every second. The first
-			// pass reserves descriptors for stat across the entire PID list.
-			keepCommand := !changed && requested&ProcessCommand != 0
-			if !keepCommand {
-				t.closeCommand()
+			// Give stat priority on the first pass. Later passes can reuse
+			// descriptors even across the five-second offscreen refresh.
+			limit := 0
+			if s.procMount.restricted {
+				t.closeMetadataFiles()
+			} else if !changed {
+				limit = s.statLimit
 			}
 			// Partial reads never postpone the staggered five-second refresh.
 			t.fresh = requested
@@ -277,12 +376,11 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 				t.fresh = allProcessFields
 			}
 			if t.fresh&(ProcessUser|ProcessCommand) != 0 {
-				s.readIdentity(t, &p, t.fresh, shown, keepCommand, now)
+				s.readIdentity(t, &p, t.fresh, shown, limit, now)
 			}
 			if hasMemory && t.fresh&ProcessShared != 0 {
 				// statm has just seven counters. One read is sufficient.
-				fd := -1
-				resident, shared := parseStatm(readCached(&fd, t.dir, "/statm", stat[:], 0))
+				resident, shared := parseStatm(readCached(&t.statmFD, t.dir, "/statm", stat[:], limit))
 				t.shared = shared
 				// Use statm's paired RES and SHR for display or SHR sorting.
 				// Otherwise keep the fresh RSS from stat even if statm is missing.
@@ -339,6 +437,83 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 	s.prevTime = snap.Time
 }
 
+func (s *Sampler) sampleStats(buf []byte, force bool) ([]int, error) {
+	from := s.resume
+	if !force && from.index > 0 && s.threads > 0 && s.forks > 0 && len(s.pids) < s.statLimit {
+		ids, err := s.listPIDs(from)
+		if err == nil && (len(ids) == from.index || ids[from.index] > ids[from.index-1]) {
+			total := s.readStats(ids, from.index, buf)
+			// /proc/loadavg counts all threads, including kernel threads.
+			// If no thread was created during the pass, exits can only
+			// reduce our total. Equality accounts for every thread at the
+			// start of the pass, even when PIDs wrapped or were reused.
+			if total == s.threads && forkCount(readProcFile(&s.hostBuf, s.root+"/stat")) == s.forks {
+				return ids, nil
+			}
+		}
+	}
+	ids, err := s.processIDs()
+	if err != nil {
+		return nil, err
+	}
+	if s.prevTicks == nil {
+		s.prevTicks = make(map[int]*procTicks, len(ids))
+	}
+	if s.readStats(ids, 0, buf) != s.threads {
+		// A PID namespace or restricted procfs may show only part of the host.
+		s.resume = pidCursor{}
+	}
+	return ids, nil
+}
+
+func (s *Sampler) readStats(ids []int, prefix int, buf []byte) uint64 {
+	var total uint64
+	for i, pid := range ids {
+		t := s.prevTicks[pid]
+		if t != nil && t.sampled == s.scan {
+			// A full directory pass can reuse this sample's earlier reads.
+			total += uint64(t.last.threads)
+			continue
+		}
+		var data []byte
+		if i < prefix {
+			// An open procfs descriptor pins the PID identity. Never open a
+			// cached number by path: it may now belong to a non-leader thread.
+			if t == nil || t.fd < 0 {
+				continue
+			}
+			n, err := syscall.Pread(t.fd, buf, 0)
+			if err != nil {
+				continue
+			}
+			data = buf[:n]
+		} else {
+			if t == nil {
+				t = &procTicks{dir: s.root + "/" + strconv.Itoa(pid), fd: -1, ioFD: -1}
+				s.prevTicks[pid] = t
+			}
+			data = t.readStat(buf, s.statLimit)
+		}
+		if len(data) == 0 {
+			continue
+		}
+		// Sleeping tasks often have a byte-identical stat record. Still
+		// sample their metadata, CPU deltas and I/O on the normal schedule.
+		if !bytes.Equal(data, t.raw) {
+			t.raw = append(t.raw[:0], data...)
+			rec, ok := parseStat(t.raw)
+			if !ok {
+				t.raw = nil
+				continue
+			}
+			t.last = rec
+		}
+		t.sampled = s.scan
+		total += uint64(t.last.threads)
+	}
+	return total
+}
+
 func parseIO(data []byte) (Transfer, bool) {
 	// rchar/wchar include pipes and cache hits. Only count storage I/O.
 	var io Transfer
@@ -381,7 +556,7 @@ func (s *Sampler) refreshGPUIdentities(snap *Snapshot, extra, ancestors ProcessF
 			continue
 		}
 		p := snap.Processes[pid]
-		s.readIdentity(t, &p, missing, false, false, snap.Time.Unix())
+		s.readIdentity(t, &p, missing, false, 0, snap.Time.Unix())
 		t.fresh |= missing
 		p.User, p.Command = t.user, t.command
 		snap.Processes[pid] = p
@@ -442,7 +617,7 @@ func openSampleFile(dir, name string, buf []byte) (int, error) {
 	return int(fd), nil
 }
 
-func (s *Sampler) readIdentity(t *procTicks, p *Process, fields ProcessFields, shown, keepCommand bool, now int64) {
+func (s *Sampler) readIdentity(t *procTicks, p *Process, fields ProcessFields, shown bool, limit int, now int64) {
 	if fields&ProcessUser != 0 {
 		var info syscall.Stat_t
 		t.user = ""
@@ -459,7 +634,7 @@ func (s *Sampler) readIdentity(t *procTicks, p *Process, fields ProcessFields, s
 	}
 	var cmd []byte
 	if t.hasMemory {
-		cmd = t.readCommand(&s.hostBuf, keepCommand, s.statLimit)
+		cmd = t.readCommand(&s.hostBuf, limit)
 	}
 	if len(cmd) == 0 {
 		t.command = cleanCommand("[" + t.comm + "]")
@@ -477,7 +652,7 @@ func (s *Sampler) readIdentity(t *procTicks, p *Process, fields ProcessFields, s
 	}
 }
 
-func (t *procTicks) readCommand(buf *bytes.Buffer, keep bool, limit int) []byte {
+func (t *procTicks) readCommand(buf *bytes.Buffer, limit int) []byte {
 	if t.cmdFD < 0 {
 		fd, err := syscall.Open(t.dir+"/cmdline", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 		if err != nil {
@@ -486,7 +661,7 @@ func (t *procTicks) readCommand(buf *bytes.Buffer, keep bool, limit int) []byte 
 		t.cmdFD = fd
 	}
 	cmd := readContents(buf, t.cmdFD)
-	if !keep || cmd == nil || t.cmdFD >= limit {
+	if cmd == nil || t.cmdFD >= limit {
 		t.closeCommand()
 	}
 	return cmd
@@ -645,10 +820,12 @@ func (u userNames) lookup(uid uint32) string {
 }
 
 type statRecord struct {
-	Process
-	comm         []byte
-	threads      int
-	ticks, stack uint64
+	comm                          []byte
+	state                         string
+	ppid, priority, nice, threads int
+	ticks, start, virtual, stack  uint64
+	resident                      Metric
+	kernelThread                  bool
 }
 
 func parseStat(data []byte) (statRecord, bool) {
@@ -686,19 +863,16 @@ func parseStat(data []byte) (statRecord, bool) {
 	}
 	const pfKthread = 0x00200000 // Linux PF_KTHREAD
 	flags, _ := strconv.ParseUint(string(f[9-3]), 10, 32)
-	p := Process{
-		PPID: int(fields[0]), Start: fields[4], State: string(f[0]), Priority: priority,
-		Nice: nice, Virtual: Num(float64(fields[5])), KernelThread: flags&pfKthread != 0,
+	rec := statRecord{
+		comm: data[left+1 : right], state: string(f[0]), ppid: int(fields[0]),
+		priority: priority, nice: nice, kernelThread: flags&pfKthread != 0,
+		ticks: fields[1] + fields[2], threads: int(fields[3]), start: fields[4], virtual: fields[5],
 	}
-	var stack uint64
-	if fields[5] > 0 {
+	if rec.virtual > 0 {
 		if rss, ok := procUint(f[24-3]); ok {
-			p.Resident = Num(float64(rss) * float64(os.Getpagesize()))
+			rec.resident = Num(float64(rss) * float64(os.Getpagesize()))
 		}
-		stack, _ = procUint(f[28-3])
+		rec.stack, _ = procUint(f[28-3])
 	}
-	return statRecord{
-		Process: p, comm: data[left+1 : right], threads: int(fields[3]),
-		ticks: fields[1] + fields[2], stack: stack,
-	}, true
+	return rec, true
 }

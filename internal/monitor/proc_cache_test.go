@@ -14,6 +14,12 @@ func procFixture(t *testing.T) (*Sampler, func(string, string)) {
 	t.Helper()
 	s := &Sampler{root: t.TempDir(), hz: 100, users: make(map[uint32]string), statLimit: statCacheLimit()}
 	t.Cleanup(s.Close)
+	if err := os.Mkdir(s.root+"/self", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.root+"/self/mounts", []byte("proc "+s.root+" proc rw 0 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	dir := filepath.Join(s.root, "41")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -163,11 +169,153 @@ func TestStatFileBudget(t *testing.T) {
 	}
 }
 
+func TestProcessMemoryRefreshAndReuse(t *testing.T) {
+	s, write := procFixture(t)
+	page := float64(os.Getpagesize())
+	sample := func(res, shared float64) {
+		t.Helper()
+		p := s.Sample(Options{VisiblePIDs: map[int]bool{41: true}}).Processes[41]
+		if p.Resident != Num(res*page) || p.Shared != Num(shared*page) {
+			t.Fatalf("got RES=%v SHR=%v, want %v and %v pages", p.Resident, p.Shared, res, shared)
+		}
+	}
+	sample(8, 3)
+	if s.prevTicks[41].statmFD != -1 {
+		t.Fatal("first sample consumed the stat descriptor budget")
+	}
+	write("statm", "10 9 4\n")
+	sample(9, 4)
+	fd := s.prevTicks[41].statmFD
+	write("statm", "10 7 2\n")
+	sample(7, 2)
+	if fd < 0 || s.prevTicks[41].statmFD != fd {
+		t.Fatal("statm descriptor was not retained")
+	}
+	// The old statm file is still readable when the PID changes owners.
+	write("replacement", "10 5 1\n")
+	if err := os.Rename(s.root+"/41/replacement", s.root+"/41/statm"); err != nil {
+		t.Fatal(err)
+	}
+	write("stat", procStat("worker", 1, 800, 8, 123))
+	sample(5, 1)
+	var info syscall.Stat_t
+	if syscall.Fstat(fd, &info) != syscall.EBADF {
+		t.Fatal("statm descriptor survived PID reuse")
+	}
+}
+
+func TestUnchangedStat(t *testing.T) {
+	s, write := procFixture(t)
+	sample := func(sec int64) Snapshot {
+		snap := Snapshot{Time: time.Unix(sec, 0), Host: Host{Uptime: Num(float64(sec))}}
+		s.readProcesses(&snap, Options{View: IOView, VisiblePIDs: map[int]bool{41: true}})
+		return snap
+	}
+	write("io", "read_bytes: 10\nwrite_bytes: 20\n")
+	first := sample(1000)
+	write("io", "read_bytes: 30\nwrite_bytes: 40\n")
+	write("cmdline", "new\x00argv\x00")
+	write("statm", "10 6 4\n")
+	second := sample(1001)
+	p := second.Processes[41]
+	if p.CPU != Num(0) || p.Age != Num(first.Processes[41].Age.Value+1) || p.Command != "new argv" ||
+		p.Resident != Num(6*float64(os.Getpagesize())) || second.IO[41].In != 30 {
+		t.Fatalf("unchanged stat hid updated fields: %+v, I/O: %+v", p, second.IO[41])
+	}
+	write("stat", "41 (worker) S")
+	if broken := sample(1002); len(broken.Processes) != 0 || len(broken.IO) != 0 {
+		t.Fatal("retained a process after a truncated stat read")
+	}
+	write("stat", procStat("worker", 100, 500, 8, 123))
+	if recovered := sample(1003).Processes[41]; recovered.CPU.Valid || !recovered.CPUTime.Valid {
+		t.Fatalf("carried a CPU delta across a missing sample: %+v", recovered)
+	}
+}
+
+func TestProcessListChanges(t *testing.T) {
+	for _, mode := range []string{"wrapped", "concurrent fork", "force", "no budget", "missing counters"} {
+		t.Run(mode, func(t *testing.T) {
+			s, write := procFixture(t)
+			first := Snapshot{Time: time.Unix(1000, 0)}
+			s.readProcesses(&first, Options{})
+			// A new process appears below the directory position saved at
+			// the end of the last scan. PID 41 is still running.
+			s.resume = pidCursor{index: 1, offset: 1 << 60}
+			write("stat", procStat("worker", 130, 500, 8, 123))
+			if err := os.Mkdir(s.root+"/7", 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(s.root+"/7/stat", []byte("7 (new) S 1 3 4 0 1 2 3 4 5 6 0 0 0 0 20 0 1 0 900 0 0\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(s.root+"/stat", []byte("cpu 1 2 3 4\nprocesses 101\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			// Only a fork after the loadavg read can leave the counts
+			// apparently balanced despite the missing PID.
+			s.threads, s.forks = 1, 101
+			var options Options
+			switch mode {
+			case "wrapped":
+				s.threads = 2
+			case "concurrent fork":
+				s.forks = 100
+			case "force":
+				options.Force = true
+			case "no budget":
+				s.statLimit = 0
+			case "missing counters":
+				s.threads, s.forks = 0, 0
+			}
+			next := Snapshot{Time: time.Unix(1001, 0)}
+			s.readProcesses(&next, options)
+			if len(next.Processes) != 2 || next.Host.Tasks != 2 || next.Processes[7].Start != 900 ||
+				next.Processes[7].CPU.Valid || next.Processes[41].CPU != Num(30) {
+				t.Fatalf("lost process or incorrect delta: %+v", next.Processes)
+			}
+		})
+	}
+}
+
+func TestRestrictedProcMount(t *testing.T) {
+	for _, mount := range []string{"proc %s proc rw,hidepid=invisible 0 0\n", "proc %s proc rw 0 0\nother %s/loadavg fuse ro 0 0\n"} {
+		s, write := procFixture(t)
+		data := strings.ReplaceAll(mount, "%s", s.root)
+		if err := os.WriteFile(s.root+"/self/mounts", []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		write("../stat", "cpu 1 2 3 4\nprocesses 101\n")
+		write("../loadavg", "1.00 2.00 3.00 1/1 41\n")
+		s.Sample(Options{})
+		s.Sample(Options{})
+		// The old descriptors are still readable, but the paths are gone.
+		for _, name := range []string{"statm", "cmdline"} {
+			if err := os.Remove(s.root + "/41/" + name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if p := s.Sample(Options{}).Processes[41]; p.Command != "[worker]" || p.Resident.Valid || p.Shared.Valid {
+			t.Fatalf("read hidden metadata: %+v", p)
+		}
+		s.resume = pidCursor{index: 1, offset: 1 << 60}
+		if err := os.Rename(s.root+"/41", s.root+"/hidden"); err != nil {
+			t.Fatal(err)
+		}
+		if snap := s.Sample(Options{}); len(snap.Processes) != 0 || snap.Host.Load[1] != Num(2) {
+			t.Fatalf("unexpected sample: %+v", snap)
+		}
+	}
+}
+
 func TestCommandDescriptorLifetime(t *testing.T) {
 	s, write := procFixture(t)
 	visible := map[int]bool{41: true}
+	sec := int64(1000)
 	sample := func() Process {
-		return s.Sample(Options{VisiblePIDs: visible}).Processes[41]
+		snap := Snapshot{Time: time.Unix(sec, 0)}
+		s.readProcesses(&snap, Options{VisiblePIDs: visible})
+		sec++
+		return snap.Processes[41]
 	}
 	sample()
 	if s.prevTicks[41].cmdFD != -1 {
@@ -184,13 +332,21 @@ func TestCommandDescriptorLifetime(t *testing.T) {
 		t.Fatal("failed to reread cmdline from the start")
 	}
 	visible[41] = false
+	write("cmdline", "offscreen\x00")
+	if p := sample(); p.Command != "changed" {
+		t.Fatal("offscreen process refreshed before its next interval")
+	}
+	if p := sample(); p.Command != "offscreen" || s.prevTicks[41].cmdFD != fd {
+		t.Fatal("periodic refresh did not reread the cached command")
+	}
+	s.statLimit = 0
+	sec = 1009
 	sample()
 	var info syscall.Stat_t
 	if s.prevTicks[41].cmdFD != -1 || syscall.Fstat(fd, &info) != syscall.EBADF {
-		t.Fatal("offscreen process held a cmdline descriptor")
+		t.Fatal("offscreen process held a cmdline descriptor over budget")
 	}
 	visible[41] = true
-	s.statLimit = 0
 	write("cmdline", "uncached")
 	if p := sample(); p.Command != "uncached" || s.prevTicks[41].cmdFD != -1 {
 		t.Fatal("edits or descriptor limit ignored")
