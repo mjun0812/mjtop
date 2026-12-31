@@ -73,5 +73,7 @@ int32_t apple_cpus(apple_t *a, cpu_t *out, int32_t max);
 int64_t apple_gpu_memory(apple_t *a); // -1 if unknown.
 uint64_t apple_memory_used(apple_t *a);
 counts_t apple_counts(apple_t *a);
-usage_t apple_usage(apple_t *a, int32_t pid);
+usage_t apple_usage(apple_t *a, int32_t pid, bool can_inspect);
+// Returns the bytes written or a larger capacity to retry with.
+int32_t apple_args(int32_t pid, void *out, int32_t capacity);
 uint64_t apple_graphics_memory(apple_t *a, int32_t pid);

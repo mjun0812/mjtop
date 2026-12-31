@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 
 // The system libraries export the following functions, but no header declares them.
 typedef struct IOReportSubscription *IOReportSubscriptionRef;
@@ -293,10 +295,15 @@ int32_t apple_clients(apple_t *a, client_t *out, int32_t max) {
 	io_iterator_t children;
 	if (IORegistryEntryGetChildIterator(a->gpu, kIOServicePlane, &children) != KERN_SUCCESS) return 0;
 	int32_t count = 0;
-	for (io_registry_entry_t child; (child = IOIteratorNext(children)); IOObjectRelease(child)) {
+	for (io_registry_entry_t child; count < max && (child = IOIteratorNext(children)); IOObjectRelease(child)) {
 		// Most clients never open a command queue, so they cannot use the GPU.
 		CFArrayRef queues = property(child, CFSTR("AppUsage"));
 		if (!queues) continue;
+		CFIndex n = CFArrayGetCount(queues);
+		if (!n) {
+			CFRelease(queues);
+			continue;
+		}
 		CFStringRef creator = property(child, CFSTR("IOUserClientCreator")); // "pid 123, name"
 		char text[64] = "";
 		if (creator) {
@@ -304,9 +311,9 @@ int32_t apple_clients(apple_t *a, client_t *out, int32_t max) {
 			CFRelease(creator);
 		}
 		client_t client = {0};
-		if (CFArrayGetCount(queues) > 0 && count < max && sscanf(text, "pid %d", &client.pid) == 1) {
+		if (sscanf(text, "pid %d", &client.pid) == 1) {
 			IORegistryEntryGetRegistryEntryID(child, &client.id);
-			for (CFIndex i = 0; i < CFArrayGetCount(queues); i++) {
+			for (CFIndex i = 0; i < n; i++) {
 				client.nanoseconds += integer(CFArrayGetValueAtIndex(queues, i), CFSTR("accumulatedGPUTime"), 0);
 			}
 			out[count++] = client;
@@ -386,11 +393,11 @@ static bool read_ledger(int32_t pid, struct ledger_entry *out) {
 	return ledger(LEDGER_ENTRIES, (caddr_t)(intptr_t)pid, (caddr_t)out, (caddr_t)&count) == 0;
 }
 
-usage_t apple_usage(apple_t *a, int32_t pid) {
+usage_t apple_usage(apple_t *a, int32_t pid, bool can_inspect) {
 	uint64_t ticks, resident;
 	struct proc_taskinfo info;
 	struct ledger_entry entries[MAX_LEDGER];
-	if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof info) == sizeof info) {
+	if (can_inspect && proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof info) == sizeof info) {
 		ticks = info.pti_total_user + info.pti_total_system;
 		resident = info.pti_resident_size;
 	} else if (read_ledger(pid, entries)) {
@@ -402,6 +409,19 @@ usage_t apple_usage(apple_t *a, int32_t pid) {
 		return (usage_t){0};
 	}
 	return (usage_t){true, ticks * a->timebase.numer / a->timebase.denom, resident};
+}
+
+int32_t apple_args(int32_t pid, void *out, int32_t capacity) {
+	int mib[] = {CTL_KERN, KERN_PROCARGS2, pid};
+	size_t n = capacity;
+	if (sysctl(mib, 3, out, &n, NULL, 0)) return 0;
+	// A short buffer returns the tail of the record without an error. Retry
+	// up to the system argument limit plus the leading argument count.
+	if (n == (size_t)capacity) {
+		size_t limit = sysconf(_SC_ARG_MAX) + sizeof(int);
+		return MIN(2 * n, limit);
+	}
+	return n;
 }
 
 uint64_t apple_graphics_memory(apple_t *a, int32_t pid) {

@@ -35,8 +35,8 @@ type AppleSampler struct {
 	prevTime                    time.Time
 
 	// Scratch space for the next read. Snapshots and previous counters own their data.
-	procBuf                  []byte
-	pathBuf                  [C.PROC_PIDPATHINFO_MAXSIZE]byte
+	procBuf, commandBuf      []byte
+	spareChannels            []channel
 	channelBuf               [C.MAX_CHANNELS]C.channel_t
 	clientBuf                [C.MAX_CLIENTS]C.client_t
 	cpuBuf                   [C.MAX_CPUS]C.cpu_t
@@ -48,12 +48,13 @@ func New() *AppleSampler {
 	version, _ := unix.Sysctl("kern.osproductversion")
 	ram, _ := unix.SysctlUint64("hw.memsize")
 	s := &AppleSampler{
-		c:        C.apple_open(),
-		hostname: strings.TrimSuffix(host, ".local"),
-		version:  "macOS " + version,
-		ram:      float64(ram),
-		users:    make(userNames),
-		procs:    make(map[int]*appleProcess),
+		c:          C.apple_open(),
+		hostname:   strings.TrimSuffix(host, ".local"),
+		version:    "macOS " + version,
+		ram:        float64(ram),
+		users:      make(userNames),
+		procs:      make(map[int]*appleProcess),
+		commandBuf: make([]byte, C.PROC_PIDPATHINFO_MAXSIZE),
 	}
 	if u, err := user.Current(); err == nil {
 		s.username = u.Username
@@ -168,7 +169,7 @@ func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64) {
 	g := s.gpu
 	channels := s.readChannels(C.GPU_REPORT, nil)
 	g.addRates(channels, s.prevGPU, s.gpuClock, elapsed)
-	s.prevGPU = channels
+	s.prevGPU, s.spareChannels = channels, s.prevGPU
 
 	smc := C.apple_gpu_temps(s.c, (*C.double)(&s.smcTemps[0]), C.MAX_SENSORS)
 	hid := C.apple_hid_gpu_temps(s.c, (*C.double)(&s.hidTemps[0]), C.MAX_SENSORS)
@@ -181,15 +182,19 @@ func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64) {
 		g.Memory.Used = Num(float64(used))
 	}
 
-	clients := s.readClients()
+	n := C.apple_clients(s.c, &s.clientBuf[0], C.MAX_CLIENTS)
+	clients := s.clientBuf[:n]
 	g.Clients = gpuShares(clients, s.prevClients, elapsed)
 	for pid, c := range g.Clients {
 		c.Memory = Num(float64(C.apple_graphics_memory(s.c, C.int32_t(pid))))
 		g.Clients[pid] = c
 	}
-	s.prevClients = make(map[uint64]int64, len(clients))
+	if s.prevClients == nil {
+		s.prevClients = make(map[uint64]int64, len(clients))
+	}
+	clear(s.prevClients)
 	for _, c := range clients {
-		s.prevClients[c.id] = c.nanoseconds
+		s.prevClients[uint64(c.id)] = int64(c.nanoseconds)
 	}
 	snap.GPUs = []GPU{g}
 }
@@ -201,10 +206,12 @@ type channel struct {
 }
 
 func (s *AppleSampler) readChannels(report C.int32_t, names *C.names_t) []channel {
-	out := make([]channel, C.apple_channels(s.c, report, &s.channelBuf[0], names, C.MAX_CHANNELS))
+	n := int(C.apple_channels(s.c, report, &s.channelBuf[0], names, C.MAX_CHANNELS))
+	out := slices.Grow(s.spareChannels[:0], n)[:n]
 	for i := range out {
 		c := &s.channelBuf[i]
-		out[i] = channel{ticks: make([]int64, c.states), nanojoules: int64(c.nanojoules)}
+		out[i].ticks = slices.Grow(out[i].ticks[:0], int(c.states))[:c.states]
+		out[i].nanojoules = int64(c.nanojoules)
 		for j := range out[i].ticks {
 			out[i].ticks[j] = int64(c.ticks[j])
 		}
@@ -269,33 +276,20 @@ func gpuTemp(smc, hid []float64) Metric {
 	return Metric{Value: hottest, Valid: hottest > 0}
 }
 
-// A client is a process's connection to the GPU. A process can have several.
-type client struct {
-	id          uint64
-	pid         int
-	nanoseconds int64
-}
-
-func (s *AppleSampler) readClients() []client {
-	out := make([]client, C.apple_clients(s.c, &s.clientBuf[0], C.MAX_CLIENTS))
-	for i := range out {
-		c := &s.clientBuf[i]
-		out[i] = client{uint64(c.id), int(c.pid), int64(c.nanoseconds)}
-	}
-	return out
-}
+// A process can have several connections to the GPU driver.
+type client = C.client_t
 
 func gpuShares(clients []client, prev map[uint64]int64, elapsed float64) map[int]Client {
 	shares := make(map[int]Client)
 	for _, c := range clients {
-		share := shares[c.pid]
+		share := shares[int(c.pid)]
 		if prev != nil {
 			// A new client starts at zero. Closing a command queue takes
 			// its time off the counter, which can then go backwards.
-			busy := max(0, c.nanoseconds-prev[c.id])
+			busy := max(0, int64(c.nanoseconds)-prev[uint64(c.id)])
 			share.SM = Num(share.SM.Value + 100*float64(busy)/1e9/elapsed)
 		}
-		shares[c.pid] = share
+		shares[int(c.pid)] = share
 	}
 	return shares
 }
@@ -303,7 +297,7 @@ func gpuShares(clients []client, prev map[uint64]int64, elapsed float64) map[int
 func (s *AppleSampler) readHost(snap *Snapshot) {
 	h := &snap.Host
 	n := int(C.apple_cpus(s.c, &s.cpuBuf[0], C.MAX_CPUS))
-	cpus := make([]cpuTimes, n+1) // The last one is the total.
+	var cpus [C.MAX_CPUS + 1]cpuTimes // The last entry in use is the total.
 	for i := range n {
 		c := &s.cpuBuf[i]
 		cpus[i] = cpuTimes{user: uint64(c.user), nice: uint64(c.nice), system: uint64(c.system), idle: uint64(c.idle)}
@@ -312,17 +306,18 @@ func (s *AppleSampler) readHost(snap *Snapshot) {
 		cpus[n].system += cpus[i].system
 		cpus[n].idle += cpus[i].idle
 	}
-	if len(s.prevCPUs) != len(cpus) {
-		s.prevCPUs = cpus // Without any elapsed time, usage stays unavailable.
+	prev := s.prevCPUs
+	if len(prev) != n+1 {
+		prev = cpus[:n+1] // Without any elapsed time, usage stays unavailable.
 	}
 	h.Cores = h.Cores[:0]
 	for i := range n {
-		core := cpus[i].delta(s.prevCPUs[i])
+		core := cpus[i].delta(prev[i])
 		core.ID = i
 		h.Cores = append(h.Cores, core)
 	}
-	h.CPU = cpus[n].delta(s.prevCPUs[n]).Usage
-	s.prevCPUs = cpus
+	h.CPU = cpus[n].delta(prev[n]).Usage
+	s.prevCPUs = append(s.prevCPUs[:0], cpus[:n+1]...)
 
 	h.RAM = Memory{Used: Num(float64(C.apple_memory_used(s.c))), Total: Num(s.ram)}
 	if swap, err := unix.SysctlRaw("vm.swapusage"); err == nil {
@@ -353,7 +348,7 @@ func (s *AppleSampler) readCoreClocks(cores []Core, want bool) {
 			_, cores[i].MHz = s.coreClocks[i].since(c.ticks, s.prevCores[i].ticks)
 		}
 	}
-	s.prevCores = channels
+	s.prevCores, s.spareChannels = channels, s.prevCores
 }
 
 func (s *AppleSampler) Close() { C.apple_close(s.c) }
