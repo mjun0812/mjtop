@@ -54,7 +54,7 @@ func TestTrafficProcIO(t *testing.T) {
 }
 
 func TestTrafficIORetry(t *testing.T) {
-	for _, tc := range []string{"periodic", "force", "reopen", "reuse", "missing"} {
+	for _, tc := range []string{"open", "read", "force", "reopen", "reuse", "missing"} {
 		t.Run(tc, func(t *testing.T) {
 			s, write := procFixture(t)
 			opts := Options{View: IOView}
@@ -67,7 +67,10 @@ func TestTrafficIORetry(t *testing.T) {
 				return snap
 			}
 			path := s.root + "/41/io"
-			if tc != "missing" {
+			switch {
+			case tc == "read":
+				denyIORead(t, path)
+			case tc != "missing":
 				if err := os.WriteFile(path, []byte("read_bytes: 1\nwrite_bytes: 2\n"), 0); err != nil {
 					t.Fatal(err)
 				}
@@ -77,22 +80,24 @@ func TestTrafficIORetry(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := sample(1000); len(got.IO) != 0 || len(got.Processes) != 1 {
+			// PID 41 starts a new five-second refresh window at 1009.
+			if got := sample(1009); len(got.IO) != 0 || len(got.Processes) != 1 {
 				t.Fatal(got.IO)
 			}
 			if tc != "missing" {
-				if err := os.Chmod(path, 0600); err != nil {
+				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
 			}
 			write("io", "read_bytes: 10\nwrite_bytes: 20\n")
-			sec := int64(1001)
+			sec := int64(1010)
 			switch tc {
-			case "periodic":
-				if got := sample(sec); len(got.IO) != 0 {
-					t.Fatal("retried denied I/O on the next tick")
+			case "open", "read":
+				for ; sec < 1014; sec++ {
+					if got := sample(sec); len(got.IO) != 0 {
+						t.Fatalf("retried denied I/O early at %d", sec)
+					}
 				}
-				sec = 1005
 			case "force":
 				opts.Force = true
 			case "reopen":
@@ -113,6 +118,39 @@ func TestTrafficIORetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func denyIORead(t *testing.T, path string) {
+	t.Helper()
+	// Without CAP_SYS_ADMIN, Linux normally lets us open our own stack
+	// but denies the read. This exercises the failure after a successful open.
+	f, err := os.Open("/proc/self/stack")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer f.Close()
+	var buf [1]byte
+	if _, err := f.ReadAt(buf[:], 0); !os.IsPermission(err) {
+		t.Skip("requires a kernel that denies reading /proc/self/stack")
+	}
+	stack, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/proc/self/stack", path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		fds, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, fd := range fds {
+			if info, err := os.Stat("/proc/self/fd/" + fd.Name()); err == nil && os.SameFile(stack, info) {
+				t.Fatal("descriptor left open after a denied read")
+			}
+		}
+	})
 }
 
 func TestTrafficInterfaceReset(t *testing.T) {
