@@ -162,11 +162,11 @@ func TestAppleCommandLine(t *testing.T) {
 		{"no arguments", 0, "/usr/libexec/helper", "HOME=/\x00", "/usr/libexec/helper"},
 	} {
 		padding := strings.Repeat("\x00", 8-len(tc.path)%8)
-		if got := commandLine([]byte(string(rune(tc.count)) + "\x00\x00\x00" + tc.path + padding + tc.rest)); got != tc.want {
+		if got := commandLine([]byte(string(rune(tc.count))+"\x00\x00\x00"+tc.path+padding+tc.rest), ""); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	if got := commandLine([]byte("\x01\x00\x00\x00overwritten")); got != "overwritten" {
+	if got := commandLine([]byte("\x01\x00\x00\x00overwritten"), ""); got != "overwritten" {
 		t.Errorf("a record that the process wrote over: %q", got)
 	}
 }
@@ -174,6 +174,32 @@ func TestAppleCommandLine(t *testing.T) {
 // spin keeps this process on a CPU.
 func spin(d time.Duration) {
 	for end := time.Now().Add(d); time.Now().Before(end); {
+	}
+}
+
+func TestAppleProcessList(t *testing.T) {
+	// One entry cannot hold both launchd and this test process.
+	s := AppleSampler{procBuf: make([]byte, unix.SizeofKinfoProc)}
+	list, err := s.processList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) < 2 {
+		t.Fatalf("got %d processes after growing the buffer", len(list))
+	}
+
+	// Leave room for new processes and check that unused slots stay out of the list.
+	buf := make([]byte, 2*len(s.procBuf))
+	s.procBuf = buf
+	list, err = s.processList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &s.procBuf[0] != &buf[0] {
+		t.Fatal("replaced a buffer with room to spare")
+	}
+	if slots := len(buf) / unix.SizeofKinfoProc; len(list) < 2 || len(list) >= slots {
+		t.Fatalf("got %d processes in a buffer for %d", len(list), slots)
 	}
 }
 
@@ -269,6 +295,10 @@ func TestAppleLiveGPU(t *testing.T) {
 	defer s.Close()
 	details := Options{CoreDetails: CoreDetails{Frequency: true}}
 	first := s.Sample(details)
+	// Cycle the scratch buffers through both reports before checking their deltas.
+	for range 3 {
+		s.Sample(details)
+	}
 	spin(100 * time.Millisecond)
 	snap := s.Sample(details)
 	accelerators, err := exec.Command("ioreg", "-rc", "AGXAccelerator", "-d1").Output()
@@ -356,8 +386,9 @@ func TestAppleWithoutGPU(t *testing.T) {
 }
 
 func TestAppleLiveProcessChanges(t *testing.T) {
-	// Both programs are called sh, so only their arguments differ.
-	cmd := exec.Command("/bin/sh", "-c", "read x; exec /bin/sh -c 'read y; exit' second")
+	// The first record exceeds the initial command buffer. Both programs
+	// are called sh, so only their arguments differ after exec.
+	cmd := exec.Command("/bin/sh", "-c", "read x; exec /bin/sh -c 'read y; exit' second", strings.Repeat("a", 32<<10))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -380,10 +411,10 @@ func TestAppleLiveProcessChanges(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		t.Fatalf("the command is still %q, want %q", p.Command, command)
+		t.Fatalf("got %.100q (%d bytes), want %.100q (%d bytes)", p.Command, len(p.Command), command, len(command))
 		return p
 	}
-	first := waitFor("/bin/sh -c read x; exec /bin/sh -c 'read y; exit' second")
+	first := waitFor(strings.Join(cmd.Args, " "))
 	io.WriteString(stdin, "\n")
 	if second := waitFor("/bin/sh -c read y; exit second"); second.Start != first.Start {
 		t.Errorf("start time changed from %d to %d", first.Start, second.Start)
@@ -395,6 +426,31 @@ func TestAppleLiveProcessChanges(t *testing.T) {
 	options.Reuse = Buffers{Processes: last.Processes, Cores: last.Host.Cores}
 	if p, ok := s.Sample(options).Processes[pid]; ok {
 		t.Errorf("still listed after it exited: %+v", p)
+	}
+}
+
+func TestAppleGPUCommands(t *testing.T) {
+	s := New()
+	defer s.Close()
+	pid := os.Getpid()
+	snap := Snapshot{Time: time.Now(), GPUs: []GPU{{Clients: map[int]Client{pid: {}}}}}
+	s.readProcesses(&snap, Options{}, 1)
+	parent := snap.Processes[pid].PPID
+	for _, tc := range []struct {
+		options    Options
+		wantParent bool
+	}{
+		{Options{GPUFields: ProcessCommand}, false},
+		{Options{GPUFields: ProcessCommand, VisiblePIDs: map[int]bool{parent: true}}, true},
+		{Options{GPUFields: ProcessCommand, GPUAncestorFields: ProcessCommand}, true},
+		{Options{HostFields: ProcessCommand}, true},
+		{Options{Force: true}, true},
+	} {
+		s.procs[pid].command, s.procs[parent].command = "old", "old"
+		s.readProcesses(&snap, tc.options, 1)
+		if snap.Processes[pid].Command != strings.Join(os.Args, " ") || (snap.Processes[parent].Command != "old") != tc.wantParent {
+			t.Errorf("wrong command refresh for %+v", tc.options)
+		}
 	}
 }
 

@@ -2,7 +2,16 @@
 
 A terminal monitor for GPUs, CPU cores, and processes. It runs on Linux x86-64 with NVIDIA GPUs and on Macs with Apple Silicon.
 
-![mjtop showing two GPUs, 16 CPU cores, and both process tables](docs/screenshot.png)
+<table>
+  <tr>
+    <th width="50%">Linux</th>
+    <th width="50%">macOS</th>
+  </tr>
+  <tr>
+    <td><a href="docs/screenshot.png"><img src="docs/screenshot.png" alt="mjtop showing two GeForce RTX 4090 GPUs, 16 CPU cores and both process tables"></a></td>
+    <td><a href="docs/screenshot-macos.png"><img src="docs/screenshot-macos.png" alt="mjtop showing the Apple M5 GPU, 10 CPU cores and both process tables"></a></td>
+  </tr>
+</table>
 
 ## Install
 
