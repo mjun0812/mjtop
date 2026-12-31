@@ -154,7 +154,7 @@ func (s *AppleSampler) Sample(options Options) Snapshot {
 		clear(s.users)
 	}
 	elapsed := snap.Time.Sub(s.prevTime).Seconds()
-	s.readGPU(&snap, elapsed)
+	s.readGPU(&snap, elapsed, options.Reuse)
 	s.readHost(&snap)
 	s.readCoreClocks(snap.Host.Cores, options.CoreDetails.Frequency)
 	s.readProcesses(&snap, options, elapsed)
@@ -167,12 +167,14 @@ func (s *AppleSampler) Sample(options Options) Snapshot {
 	return snap
 }
 
-func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64) {
+func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64, reuse Buffers) {
 	if s.gpu.Name == "" {
 		snap.GPUError = "No Apple GPU found"
 		return
 	}
-	g := s.gpu
+	snap.GPUs = reuse.prepareGPUs(1)
+	g := &snap.GPUs[0]
+	g.Name, g.Cores = s.gpu.Name, s.gpu.Cores
 	channels := s.readChannels(C.GPU_REPORT, nil)
 	g.addRates(channels, s.prevGPU, s.gpuClock, elapsed)
 	s.prevGPU, s.spareChannels = channels, s.prevGPU
@@ -190,7 +192,7 @@ func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64) {
 
 	n := C.apple_clients(s.c, &s.clientBuf[0], C.MAX_CLIENTS)
 	clients := s.clientBuf[:n]
-	g.Clients = gpuShares(clients, s.prevClients, elapsed)
+	gpuShares(g.Clients, clients, s.prevClients, elapsed)
 	for pid, c := range g.Clients {
 		c.Memory = Num(float64(C.apple_graphics_memory(s.c, C.int32_t(pid))))
 		g.Clients[pid] = c
@@ -202,7 +204,6 @@ func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64) {
 	for _, c := range clients {
 		s.prevClients[uint64(c.id)] = int64(c.nanoseconds)
 	}
-	snap.GPUs = []GPU{g}
 }
 
 // A channel is an IOReport counter: the time spent in each state, or energy if it has no states.
@@ -285,8 +286,7 @@ func gpuTemp(smc, hid []float64) Metric {
 // A process can have several connections to the GPU driver.
 type client = C.client_t
 
-func gpuShares(clients []client, prev map[uint64]int64, elapsed float64) map[int]Client {
-	shares := make(map[int]Client)
+func gpuShares(shares map[int]Client, clients []client, prev map[uint64]int64, elapsed float64) {
 	for _, c := range clients {
 		share := shares[int(c.pid)]
 		if prev != nil {
@@ -297,7 +297,6 @@ func gpuShares(clients []client, prev map[uint64]int64, elapsed float64) map[int
 		}
 		shares[int(c.pid)] = share
 	}
-	return shares
 }
 
 func (s *AppleSampler) readHost(snap *Snapshot) {

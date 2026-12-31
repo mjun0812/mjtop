@@ -178,6 +178,28 @@ func (c canvas) put(x, y, n int, str string, style tcell.Style) {
 	}
 }
 
+// Formatted fields use printable ASCII. Copy them straight from their scratch
+// buffer; only the general text path needs to retain multi-rune graphemes.
+func (c canvas) putASCII(x, y int, text []byte, style tcell.Style) {
+	s, ok := c.Screen.(*terminal)
+	if !ok {
+		c.put(x, y, len(text), string(text), style)
+		return
+	}
+	if x < 0 || x >= c.w || y < 0 || y >= c.h {
+		return
+	}
+	id := s.styleID(style)
+	at := y*s.w + x
+	for i, b := range text[:min(len(text), c.w-x)] {
+		g := cell(rune(b), id)
+		if g == ' ' {
+			g = 0
+		}
+		s.next.cells[at+i] = g
+	}
+}
+
 func clip(s string, width int) string {
 	s, _ = fitText(s, width)
 	return s

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"slices"
@@ -285,6 +286,10 @@ func (v *view) processLine(c canvas, y int, t *table, widths []int, i int) {
 			c.put(start, y, x-start, label, style)
 			continue
 		}
+		if col == virtOrder || col == resOrder || col == shrOrder || col == cpuTimeOrder {
+			c.hostNumber(start, y, w, col, &r, selected)
+			continue
+		}
 		var text string
 		style := base
 		if network {
@@ -301,15 +306,17 @@ func (v *view) processLine(c canvas, y int, t *table, widths []int, i int) {
 				style = r.fieldStyle(col, v.snap.User)
 			}
 		}
-		if col != userOrder && col != interfaceOrder {
-			text = right(text, w)
-		}
-		if !selected && (col == virtOrder || col == resOrder || col == shrOrder || col == cpuTimeOrder) {
-			c.hostNumber(start, y, col, text)
-			continue
-		}
 		if selected {
 			style = base
+		}
+		if col != userOrder && col != interfaceOrder {
+			if pad := w - textWidth(text); pad > 0 {
+				if style != plain && !selected {
+					c.fill(start, y, pad, ' ', style)
+				}
+				start += pad
+				w -= pad
+			}
 		}
 		c.put(start, y, w, text, style)
 	}
@@ -392,21 +399,30 @@ func (r *processRow) fieldStyle(col column, user string) tcell.Style {
 	return plain
 }
 
-// The strings here are right-aligned ASCII. The thousands group has the
-// color of the next unit, and decimal places have the previous unit's color.
-func (c canvas) hostNumber(x, y int, col column, text string) {
+func (c canvas) hostNumber(x, y, width int, col column, r *processRow, selected bool) {
+	// Reserve the padding first so even a multi-color field needs only one buffer.
+	var buf [40]byte
+	for i := range width {
+		buf[i] = ' '
+	}
+	text := r.appendHostNumber(buf[:width], col)
+	text = text[min(width, len(text)-width):]
+	if selected {
+		c.putASCII(x, y, text[:width], highlight)
+		return
+	}
 	write := func(n int, style tcell.Style) {
-		c.put(x, y, n, text[:n], style)
+		c.putASCII(x, y, text[:n], style)
 		x += n
 		text = text[n:]
 	}
-	if strings.HasSuffix(text, "N/A") {
+	if bytes.HasSuffix(text, []byte("N/A")) {
 		write(len(text), gray)
 		return
 	}
 	if col == cpuTimeOrder {
 		for {
-			i := strings.IndexAny(text, "ydh")
+			i := bytes.IndexAny(text, "ydh")
 			if i < 0 {
 				write(len(text), plain)
 				return
@@ -421,10 +437,11 @@ func (c canvas) hostNumber(x, y int, col column, text string) {
 			}
 		}
 	}
+	// The thousands group has the next unit's color, decimals the previous one.
 	unit := strings.IndexByte("MGTP", text[len(text)-1]) + 1
 	colors := [...]tcell.Style{plain, cyan, green, red.Bold(true)}
 	style := colors[min(unit, 3)]
-	if dot := strings.IndexByte(text, '.'); dot >= 0 {
+	if dot := bytes.IndexByte(text, '.'); dot >= 0 {
 		write(dot, style)
 		write(len(text)-1, colors[min(unit-1, 3)])
 	} else {
@@ -432,7 +449,7 @@ func (c canvas) hostNumber(x, y int, col column, text string) {
 		if unit > 0 {
 			tail++ // include the suffix
 		}
-		if len(strings.TrimLeft(text, " ")) > tail {
+		if len(bytes.TrimLeft(text, " ")) > tail {
 			write(len(text)-tail, colors[min(unit+1, 3)])
 		}
 	}
@@ -442,16 +459,17 @@ func (c canvas) hostNumber(x, y int, col column, text string) {
 func (t *table) command(c canvas, x, y int, r *processRow, base tcell.Style) {
 	width := c.w - x
 	// Keep the executable visible even in deep trees.
-	var prefix []rune
+	var tree string
+	var indent int
 	if t.tree {
 		var buf [32]rune
-		prefix = r.treePrefix(buf[:0], width-5)
+		prefix := r.treePrefix(buf[:0], width-5)
+		tree, indent = string(prefix), len(prefix)
 	}
-	tree := string(prefix)
 	cmd := known(r.Command)
 	argv0, _, _ := strings.Cut(cmd, " ")
 	name := strings.LastIndexByte(argv0, '/') + 1
-	if available := width - len(prefix); name > 0 && len(argv0) > available && uniseg.StringWidth(argv0) > available {
+	if available := width - indent; name > 0 && len(argv0) > available && uniseg.StringWidth(argv0) > available {
 		cmd = cmd[name:]
 		argv0 = argv0[name:]
 		name = 0
@@ -504,27 +522,6 @@ func (r *processRow) field(col column, w int) string {
 		return strconv.Itoa(r.Nice)
 	case stateOrder:
 		return r.State
-	case virtOrder, resOrder, shrOrder:
-		return processMemory(r.metric(col))
-	case cpuTimeOrder:
-		if !r.CPUTime.Valid {
-			return "N/A"
-		}
-		cs := int(math.Round(100 * r.CPUTime.Value))
-		sec := cs / 100
-		days := sec / 86400
-		switch {
-		case days >= 365:
-			return fmt.Sprintf("%dy%03dd", days/365, days%365)
-		case days >= 10:
-			return fmt.Sprintf("%dd%02dh", days, sec/3600%24)
-		case days > 0:
-			return fmt.Sprintf("%dd%02dh%02dm", days, sec/3600%24, sec/60%60)
-		case sec >= 3600:
-			return fmt.Sprintf("%dh%02d:%02d", sec/3600, sec/60%60, sec%60)
-		default:
-			return fmt.Sprintf("%d:%02d.%02d", sec/60, sec%60, cs%100)
-		}
 	case gpuOrder:
 		return strconv.Itoa(r.gpu)
 	case pidOrder:
@@ -570,13 +567,37 @@ func (r *processRow) field(col column, w int) string {
 	}
 }
 
-func processMemory(m monitor.Metric) string {
+func (r *processRow) appendHostNumber(dst []byte, col column) []byte {
+	if col != cpuTimeOrder {
+		return appendProcessMemory(dst, r.metric(col))
+	}
+	if !r.CPUTime.Valid {
+		return append(dst, "N/A"...)
+	}
+	cs := int(math.Round(100 * r.CPUTime.Value))
+	sec := cs / 100
+	days := sec / 86400
+	switch {
+	case days >= 365:
+		return fmt.Appendf(dst, "%dy%03dd", days/365, days%365)
+	case days >= 10:
+		return fmt.Appendf(dst, "%dd%02dh", days, sec/3600%24)
+	case days > 0:
+		return fmt.Appendf(dst, "%dd%02dh%02dm", days, sec/3600%24, sec/60%60)
+	case sec >= 3600:
+		return fmt.Appendf(dst, "%dh%02d:%02d", sec/3600, sec/60%60, sec%60)
+	default:
+		return fmt.Appendf(dst, "%d:%02d.%02d", sec/60, sec%60, cs%100)
+	}
+}
+
+func appendProcessMemory(dst []byte, m monitor.Metric) []byte {
 	if !m.Valid {
-		return "N/A"
+		return append(dst, "N/A"...)
 	}
 	kib := int64(m.Value) / 1024
 	if kib < 100000 {
-		return strconv.FormatInt(kib, 10)
+		return strconv.AppendInt(dst, kib, 10)
 	}
 	// Fit the same five-character field as htop, truncating at the unit boundary.
 	units := "MGTP"
@@ -587,11 +608,11 @@ func processMemory(m monitor.Metric) string {
 	}
 	switch {
 	case hundredths < 1000:
-		return fmt.Sprintf("%d.%02d%c", hundredths/100, hundredths%100, units[0])
+		return fmt.Appendf(dst, "%d.%02d%c", hundredths/100, hundredths%100, units[0])
 	case hundredths < 10000:
-		return fmt.Sprintf("%d.%d%c", hundredths/100, hundredths/10%10, units[0])
+		return fmt.Appendf(dst, "%d.%d%c", hundredths/100, hundredths/10%10, units[0])
 	default:
-		return strconv.FormatInt(hundredths/100, 10) + units[:1]
+		return append(strconv.AppendInt(dst, hundredths/100, 10), units[0])
 	}
 }
 

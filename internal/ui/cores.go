@@ -71,35 +71,52 @@ func (c canvas) coreMeters(y int, h monitor.Host, grid coreGrid) monitor.CoreDet
 		x += grid.digits
 		c.put(x, line, 1, "[", bold)
 		x++
-		readout := coreValue(core.Usage, 6, 1, "%")
-		if freq {
-			readout += coreValue(core.MHz, mhzWidth, 0, "MHz")
+		// Build the complete meter once, including the gap after the bars.
+		filled := 0
+		if core.Usage.Valid && core.Usage.Value > 0 {
+			filled = max(1, int(math.Round(core.Usage.Value*float64(barWidth)/100)))
 		}
-		c.coreBar(x, line, grid.width, barWidth, core, readout+temp)
+		var cells strings.Builder
+		cells.Grow(grid.width + 1) // The degree sign takes two bytes.
+		for j := range barWidth {
+			if j < filled {
+				cells.WriteByte('|')
+			} else {
+				cells.WriteByte(' ')
+			}
+		}
+		writeCoreValue(&cells, core.Usage, 6, 1, "%")
+		if freq {
+			writeCoreValue(&cells, core.MHz, mhzWidth, 0, "MHz")
+		}
+		cells.WriteString(temp)
+		c.coreBar(x, line, grid.width, core, cells.String())
 		c.put(x+grid.width, line, 1, "]", bold)
 	}
 	c.rule(y+grid.rows, "╘═╧╛", c.w-2)
 	return want
 }
 
-func coreValue(m monitor.Metric, width, precision int, unit string) string {
-	if !m.Valid {
-		return right("N/A", width)
-	}
+func writeCoreValue(dst *strings.Builder, m monitor.Metric, width, precision int, unit string) {
 	var buf [24]byte
-	digits := strconv.AppendFloat(buf[:0], m.Value, 'f', precision, 64)
-	return strings.Repeat(" ", max(0, width-len(digits)-len(unit))) + string(digits) + unit
+	text := []byte("N/A")
+	if m.Valid {
+		text = strconv.AppendFloat(buf[:0], m.Value, 'f', precision, 64)
+		text = append(text, unit...)
+	}
+	for i := len(text); i < width; i++ {
+		dst.WriteByte(' ')
+	}
+	dst.Write(text)
 }
 
-func (c canvas) coreBar(x, y, width, barWidth int, core monitor.Core, readout string) {
+func (c canvas) coreBar(x, y, width int, core monitor.Core, cells string) {
 	if !core.Usage.Valid || core.Usage.Value == 0 {
-		c.put(x, y, width, strings.Repeat(" ", barWidth)+readout, gray)
+		c.put(x, y, width, cells, gray)
 		return
 	}
 	// Keep the original number of bars. Like htop, let color continue
 	// across the readout as load increases. All meter glyphs occupy one cell.
-	filled := max(1, int(math.Round(core.Usage.Value*float64(barWidth)/100)))
-	cells := strings.Repeat("|", filled) + strings.Repeat(" ", barWidth-filled) + readout
 	at := 0
 	paint := func(share float64, style tcell.Style) {
 		end := min(width, at+int(math.Ceil(share*float64(width)/100)))

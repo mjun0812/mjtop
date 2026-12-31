@@ -134,9 +134,26 @@ func TestHostProcessesWithoutGPU(t *testing.T) {
 }
 
 func TestMemoryMissingAndZero(t *testing.T) {
-	ram, swap := parseMemory("MemTotal: 123 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+	ram, swap := parseMemory([]byte("MemTotal: 123 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"))
 	if ram.Used.Valid || ram.Percent().Valid || swap.Used != Num(0) || swap.Percent().Valid {
 		t.Fatal(ram, swap)
+	}
+}
+
+func TestGPUBufferReuse(t *testing.T) {
+	var spare Buffers
+	old := Snapshot{GPUs: spare.prepareGPUs(2)}
+	old.GPUs[0].Clients[17] = Client{Memory: Num(1024)}
+	old.GPUs[1].Details.TX = Num(20)
+	current := Snapshot{GPUs: spare.prepareGPUs(2)}
+	current.GPUs[0].Clients[17] = Client{Memory: Num(2048)}
+	next := old.Buffers().prepareGPUs(2)
+	if len(next[0].Clients) != 0 || next[1].Details.TX.Valid {
+		t.Fatal("stale GPU client or throughput", next)
+	}
+	next[0].Clients[17] = Client{}
+	if current.GPUs[0].Clients[17].Memory != Num(2048) {
+		t.Fatal("live snapshot modified by a later sample")
 	}
 }
 
