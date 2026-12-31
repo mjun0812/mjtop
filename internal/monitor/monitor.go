@@ -98,24 +98,26 @@ type Snapshot struct {
 
 type Sampler struct {
 	*gpuSource
-	root, username, hostname string
-	cpuDir, tctlPath         string
-	users                    userNames
-	hz                       float64
-	hostBuf                  bytes.Buffer
-	netBuf                   []byte
-	pids                     []int
-	procMount                procMount
-	resume                   pidCursor
-	forks, threads           uint64
-	lastPID                  int
-	prevCPU                  []cpuHistory
-	cpuScan                  uint64
-	frequencies              []frequencySource
-	prevTime                 time.Time
-	prevTicks                map[int]*procTicks
-	statLimit                int
-	scan                     uint64
+	root, hostname   string
+	cpuDir, tctlPath string
+	uid              uint32
+	users            userNames
+	lookup           userLookup
+	hz               float64
+	hostBuf          bytes.Buffer
+	netBuf           []byte
+	pids             []int
+	procMount        procMount
+	resume           pidCursor
+	forks, threads   uint64
+	lastPID          int
+	prevCPU          []cpuHistory
+	cpuScan          uint64
+	frequencies      []frequencySource
+	prevTime         time.Time
+	prevTicks        map[int]*procTicks
+	statLimit        int
+	scan             uint64
 }
 
 type CoreDetails struct {
@@ -173,10 +175,11 @@ type Options struct {
 }
 
 func (s *Sampler) Sample(options Options) Snapshot {
-	snap := Snapshot{Time: time.Now(), User: s.username, Hostname: s.hostname, Processes: options.Reuse.Processes}
+	snap := Snapshot{Time: time.Now(), Hostname: s.hostname, Processes: options.Reuse.Processes}
 	snap.Host.Cores = options.Reuse.Cores
 	if options.Force {
 		s.closeFrequencies()
+		s.lookup.stop()
 		clear(s.users)
 		for _, t := range s.prevTicks {
 			if t.procMetadata != nil {
@@ -189,7 +192,10 @@ func (s *Sampler) Sample(options Options) Snapshot {
 	}
 	s.readHost(&snap)
 	s.readCoreDetails(&snap.Host, options.CoreDetails)
+	s.applyUserNames()
 	s.readProcesses(&snap, options)
+	snap.User = s.users[s.uid]
+	s.lookup.start()
 	if options.View == NetworkView {
 		snap.Interfaces = readInterfaces(options.Reuse.Interfaces, &s.netBuf)
 	} else {
@@ -199,6 +205,7 @@ func (s *Sampler) Sample(options Options) Snapshot {
 }
 
 func (s *Sampler) Close() {
+	s.lookup.stop()
 	s.closeFrequencies()
 	s.closeProcFiles()
 	if s.gpuSource != nil {

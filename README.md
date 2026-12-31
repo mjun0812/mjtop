@@ -65,4 +65,6 @@ Each tab collects its own counters only while open. Rates need two samples. `N/A
 
 On Linux, mjtop retries permission-denied I/O counters every five seconds. Press `r` to retry immediately.
 
+On Linux, mjtop runs `getent passwd` in the background for process owners it can't identify locally, including LDAP users. The `USER` column shows the numeric UID until a name is available. Press `r` to refresh cached names and retry unresolved UIDs.
+
 [Development and release instructions](docs/development.md)

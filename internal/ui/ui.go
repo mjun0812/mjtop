@@ -4,6 +4,7 @@ package ui
 import (
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -63,6 +64,11 @@ func newView() *view {
 }
 
 func Run(screen InteractiveScreen) {
+	var sampling sync.WaitGroup
+	if runtime.GOOS == "linux" {
+		// Let the sampler stop its account lookup before the process exits.
+		defer sampling.Wait()
+	}
 	done := make(chan struct{})
 	defer close(done)
 	events := screen.Events()
@@ -70,7 +76,7 @@ func Run(screen InteractiveScreen) {
 	// Only one sample can be in flight. Slow reads never block resize or keys.
 	requests := make(chan monitor.Options)
 	samples := make(chan monitor.Snapshot)
-	go func() {
+	sampling.Go(func() {
 		s := monitor.New()
 		defer s.Close()
 		for {
@@ -86,7 +92,7 @@ func Run(screen InteractiveScreen) {
 				}
 			}
 		}
-	}()
+	})
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	v := newView()
