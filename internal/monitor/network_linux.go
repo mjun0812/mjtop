@@ -3,8 +3,6 @@ package monitor
 import (
 	"bytes"
 	"net/netip"
-	"syscall"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -26,6 +24,7 @@ func readInterfaces(out map[string]Interface, buf *[]byte) map[string]Interface 
 		return nil
 	}
 	defer unix.Close(fd)
+	var speed [32]byte
 	for line := range bytes.Lines(data) {
 		label, fields, ok := bytes.Cut(line, []byte(":"))
 		var values [9][]byte
@@ -52,34 +51,13 @@ func readInterfaces(out map[string]Interface, buf *[]byte) map[string]Interface 
 			nic.Address, _ = netip.AddrFromSlice(addr)
 		}
 		if nic.Up {
-			nic.BitsPerSecond = linkSpeed(fd, name)
+			tmp := -1
+			b := readCached(&tmp, "/sys/class/net/"+name, "/speed", speed[:], 0)
+			if v, ok := procUint(bytes.TrimSpace(b)); ok {
+				nic.BitsPerSecond = v * 1e6
+			}
 		}
 		out[name] = nic
 	}
 	return out
-}
-
-// ETHTOOL_GSET reads the same driver link settings as sysfs speed, using
-// the socket we already have. Linux splits the speed in Mbps across two fields.
-func linkSpeed(fd int, name string) uint64 {
-	type ethtoolCmd struct {
-		cmd     uint32
-		_       [8]byte
-		speed   uint16
-		_       [14]byte
-		speedHi uint16
-		_       [14]byte
-	}
-	req := struct {
-		name [unix.IFNAMSIZ]byte
-		data *ethtoolCmd
-		_    [unsafe.Sizeof(unix.Ifreq{}) - unix.IFNAMSIZ - unix.SizeofPtr]byte
-	}{data: &ethtoolCmd{cmd: unix.ETHTOOL_GSET}}
-	copy(req.name[:], name)
-	_, _, errno := syscall.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&req)))
-	speed := uint32(req.data.speedHi)<<16 | uint32(req.data.speed)
-	if errno != 0 || speed == ^uint32(0) {
-		return 0
-	}
-	return uint64(speed) * 1e6
 }
