@@ -9,6 +9,7 @@ import "C"
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"time"
 	"unsafe"
 
@@ -33,9 +34,14 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 	if snap.Processes == nil {
 		snap.Processes = make(map[int]Process, len(list))
 	}
-	// Reading every command line takes several times as long as the rest of
-	// the sample, so only do that when a table is searched or sorted by it.
-	allCommands := options.Force || (options.HostFields|options.GPUFields)&ProcessCommand != 0
+	// A GPU search matches clients only. Ordering a tree by command also
+	// compares parents, which can be anywhere in the process list.
+	allCommands := options.Force || (options.HostFields|options.GPUAncestorFields)&ProcessCommand != 0
+	var clients map[int]Client
+	if options.GPUFields&ProcessCommand != 0 && len(snap.GPUs) > 0 {
+		clients = snap.GPUs[0].Clients
+	}
+	euid := uint32(os.Geteuid())
 	s.scan++
 	for i := range list {
 		info := &list[i]
@@ -51,15 +57,18 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 			t = &appleProcess{start: uint64(start)}
 			s.procs[pid] = t
 		}
-		if !same || t.comm != comm || allCommands || options.VisiblePIDs[pid] {
-			t.comm, t.command = comm, readCommand(pid, comm[:], s.pathBuf[:])
+		uid := info.Eproc.Ucred.Uid
+		canInspect := euid == 0 || euid == uid
+		if _, gpuClient := clients[pid]; !same || t.comm != comm || allCommands || gpuClient || options.VisiblePIDs[pid] {
+			t.comm = comm
+			t.command = s.readCommand(pid, t, canInspect)
 		}
 		p := Process{
 			PID: pid, PPID: int(info.Eproc.Ppid), Start: t.start, Nice: int(info.Proc.P_nice),
-			User: s.users.lookup(info.Eproc.Ucred.Uid), Command: t.command,
+			User: s.users.lookup(uid), Command: t.command,
 			Age: Num(snap.Time.Sub(time.Unix(0, start)).Seconds()),
 		}
-		if usage := C.apple_usage(s.c, C.int32_t(pid)); usage.ok {
+		if usage := C.apple_usage(s.c, C.int32_t(pid), C.bool(canInspect)); usage.ok {
 			p.CPUTime = Num(float64(usage.cpu_nanoseconds) / 1e9)
 			if t.cpuTime.Valid && p.CPUTime.Value >= t.cpuTime.Value {
 				p.CPU = Num(100 * (p.CPUTime.Value - t.cpuTime.Value) / elapsed)
@@ -106,20 +115,28 @@ func (s *AppleSampler) processList() ([]unix.KinfoProc, error) {
 }
 
 // The arguments of another user's process are private, but the path of its executable is not.
-func readCommand(pid int, comm, path []byte) string {
-	if args, err := unix.SysctlRaw("kern.procargs2", pid); err == nil && len(args) > 4 {
-		return commandLine(args)
+func (s *AppleSampler) readCommand(pid int, t *appleProcess, canInspect bool) string {
+	for canInspect {
+		n := int(C.apple_args(C.int32_t(pid), unsafe.Pointer(&s.commandBuf[0]), C.int32_t(len(s.commandBuf))))
+		if n <= 4 {
+			break
+		}
+		if n > len(s.commandBuf) {
+			s.commandBuf = make([]byte, n)
+			continue
+		}
+		return commandLine(s.commandBuf[:n], t.command)
 	}
-	if n := C.proc_pidpath(C.int(pid), unsafe.Pointer(&path[0]), C.uint32_t(len(path))); n > 0 {
-		return cleanCommand(string(path[:n]))
+	if n := C.proc_pidpath(C.int(pid), unsafe.Pointer(&s.commandBuf[0]), C.PROC_PIDPATHINFO_MAXSIZE); n > 0 {
+		return commandText(s.commandBuf[:n], t.command)
 	}
-	return cleanCommand("[" + unix.ByteSliceToString(comm) + "]")
+	return cleanCommand("[" + unix.ByteSliceToString(t.comm[:]) + "]")
 }
 
-// commandLine joins the arguments in a KERN_PROCARGS2 record. It holds the argument count, the
+// commandLine joins the arguments in place. A KERN_PROCARGS2 record holds the argument count, the
 // path of the executable, the arguments and the environment. A NUL ends each string. More NULs
 // extend the path to a multiple of 8 bytes, so any NULs after that are empty arguments.
-func commandLine(record []byte) string {
+func commandLine(record []byte, previous string) string {
 	count := binary.LittleEndian.Uint32(record)
 	path, _, _ := bytes.Cut(record[4:], []byte{0})
 	args := record[min(len(record), 4+(len(path)/8+1)*8):] // The process can write over its record.
@@ -134,7 +151,19 @@ func commandLine(record []byte) string {
 	}
 	args = bytes.TrimRight(args[:end], "\x00")
 	if len(args) == 0 {
-		return cleanCommand(string(path))
+		return commandText(path, previous)
 	}
-	return cleanCommand(string(args))
+	for i, b := range args {
+		if b == 0 {
+			args[i] = ' '
+		}
+	}
+	return commandText(args, previous)
+}
+
+func commandText(raw []byte, previous string) string {
+	if string(raw) == previous {
+		return previous
+	}
+	return cleanCommand(string(raw))
 }
