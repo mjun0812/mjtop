@@ -57,16 +57,29 @@ const (
 	commandOrder  column = "Command"
 )
 
+var (
+	ioColumns      = []column{pidOrder, userOrder, readOrder, writeOrder, ioOrder, readTotal, writeTotal, commandOrder}
+	networkColumns = []column{interfaceOrder, linkState, rxOrder, txOrder, rxTotal, txTotal, speedOrder, addressOrder}
+	macHostColumns = []column{pidOrder, userOrder, niceOrder, resOrder, cpuOrder, ramOrder, cpuTimeOrder, commandOrder}
+	macGPUColumns  = []column{pidOrder, userOrder, vramOrder, gpuTimeOrder, cpuOrder, ramOrder, timeOrder, commandOrder}
+	hostColumns    = []column{pidOrder, userOrder, priorityOrder, niceOrder, virtOrder, resOrder, shrOrder, stateOrder, cpuOrder, ramOrder, cpuTimeOrder, commandOrder}
+	gpuColumns     = []column{gpuOrder, pidOrder, userOrder, vramOrder, smOrder, bwOrder, cpuOrder, ramOrder, timeOrder, commandOrder}
+)
+
 func (t *table) columns() []column {
 	switch {
+	case t.kind == monitor.IOView:
+		return ioColumns
+	case t.kind == monitor.NetworkView:
+		return networkColumns
 	case t.mac && t.host:
-		return []column{pidOrder, userOrder, niceOrder, resOrder, cpuOrder, ramOrder, cpuTimeOrder, commandOrder}
+		return macHostColumns
 	case t.mac:
-		return []column{pidOrder, userOrder, vramOrder, gpuTimeOrder, cpuOrder, ramOrder, timeOrder, commandOrder}
+		return macGPUColumns
 	case t.host:
-		return []column{pidOrder, userOrder, priorityOrder, niceOrder, virtOrder, resOrder, shrOrder, stateOrder, cpuOrder, ramOrder, cpuTimeOrder, commandOrder}
+		return hostColumns
 	default:
-		return []column{gpuOrder, pidOrder, userOrder, vramOrder, smOrder, bwOrder, cpuOrder, ramOrder, timeOrder, commandOrder}
+		return gpuColumns
 	}
 }
 
@@ -77,15 +90,33 @@ func (t *table) rebuild(s monitor.Snapshot) {
 	}
 	rows := t.records[:0]
 	query := strings.ToLower(t.query)
-	if t.host {
+	if t.kind == monitor.NetworkView {
+		rows = slices.Grow(rows, len(s.Interfaces))
+		for name, nic := range s.Interfaces {
+			if query != "" && !strings.Contains(strings.ToLower(name), query) && !(nic.Address.IsValid() && strings.Contains(nic.Address.String(), query)) {
+				continue
+			}
+			rows = append(rows, row{text: name})
+		}
+	} else if t.host {
 		if query == "" || t.tree {
 			rows = slices.Grow(rows, len(s.Processes))
 		}
+		sortIO := t.kind == monitor.IOView && isIOColumn(t.order)
 		for _, p := range s.Processes {
 			if query != "" && !t.tree && !matches(&p, query) {
 				continue
 			}
-			rows = append(rows, t.makeRow(&p, -1, nil))
+			if !sortIO {
+				rows = append(rows, t.makeRow(&p, -1, nil))
+				continue
+			}
+			io, ok := s.IO[p.PID]
+			m := transferMetric(io, t.order)
+			if t.reverse {
+				m.Value = -m.Value
+			}
+			rows = append(rows, row{PID: p.PID, Start: p.Start, gpu: -1, number: -m.Value, missing: !ok || !m.Valid})
 		}
 	} else {
 		t.clients = t.clients[:0]
@@ -113,6 +144,10 @@ func (t *table) rebuild(s monitor.Snapshot) {
 	t.rows = slices.Grow(t.rows[:0], len(rows))[:len(rows)]
 	for i := range rows {
 		t.rows[i] = &rows[i]
+	}
+	if t.kind == monitor.NetworkView {
+		t.sortInterfaces(s.Interfaces, selected.text)
+		return
 	}
 	if t.order == userOrder || t.order == stateOrder || t.order == commandOrder {
 		slices.SortFunc(t.rows, t.compareText)

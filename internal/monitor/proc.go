@@ -66,7 +66,7 @@ func decimal(str string) Metric {
 type procTicks struct {
 	start, ticks, seen uint64
 	dir, comm, command string
-	fd                 int
+	fd, ioFD           int
 	*procMetadata
 }
 
@@ -102,6 +102,9 @@ func (s *Sampler) closeProcFiles() {
 func (t *procTicks) close() {
 	if t.fd >= 0 {
 		syscall.Close(t.fd)
+	}
+	if t.ioFD >= 0 {
+		syscall.Close(t.ioFD)
 	}
 	t.dropMetadata()
 }
@@ -177,6 +180,9 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 	if snap.Processes == nil {
 		snap.Processes = make(map[int]Process, len(pids))
 	}
+	if options.View == IOView {
+		snap.prepareIO(options.Reuse.IO, len(pids))
+	}
 	hostFields := options.HostFields
 	if options.Force || options.VisiblePIDs == nil {
 		hostFields = allProcessFields
@@ -189,7 +195,7 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 	for _, pid := range pids {
 		t := s.prevTicks[pid]
 		if t == nil {
-			t = &procTicks{dir: s.root + "/" + strconv.Itoa(pid), fd: -1}
+			t = &procTicks{dir: s.root + "/" + strconv.Itoa(pid), fd: -1, ioFD: -1}
 			s.prevTicks[pid] = t
 		}
 		rec, ok := parseStat(t.readStat(stat[:], s.statLimit))
@@ -278,6 +284,19 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 			p.RAM = Num(100 * p.Resident.Value / total.Value)
 		}
 		t.start, t.ticks, t.seen = p.Start, rec.ticks, s.scan
+		if t.ioFD >= 0 && (snap.IO == nil || !same) {
+			syscall.Close(t.ioFD)
+			t.ioFD = -1
+		}
+		if snap.IO != nil {
+			limit := 0
+			if same {
+				limit = s.statLimit
+			}
+			if io, ok := parseIO(readCached(&t.ioFD, t.dir, "/io", stat[:], limit)); ok {
+				snap.IO[pid] = io
+			}
+		}
 		snap.Processes[pid] = p
 	}
 	for pid, t := range s.prevTicks {
@@ -297,6 +316,22 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 		s.refreshGPUIdentities(snap, extra, options.GPUAncestorFields&extra)
 	}
 	s.prevTime = snap.Time
+}
+
+func parseIO(data []byte) (Transfer, bool) {
+	// rchar/wchar include pipes and cache hits. Only count storage I/O.
+	var io Transfer
+	var read, written bool
+	for line := range bytes.Lines(data) {
+		key, value, _ := bytes.Cut(line, []byte(":"))
+		switch string(key) {
+		case "read_bytes":
+			io.In, read = procUint(bytes.TrimSpace(value))
+		case "write_bytes":
+			io.Out, written = procUint(bytes.TrimSpace(value))
+		}
+	}
+	return io, read && written
 }
 
 // Resolve this sample's GPU clients and parents after the stat pass. Searching

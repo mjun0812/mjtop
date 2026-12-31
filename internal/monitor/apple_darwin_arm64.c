@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -409,6 +410,12 @@ usage_t apple_usage(apple_t *a, int32_t pid, bool can_inspect) {
 		return (usage_t){0};
 	}
 	return (usage_t){true, ticks * a->timebase.numer / a->timebase.denom, resident};
+}
+
+disk_t apple_disk(int32_t pid) {
+	struct rusage_info_v2 r;
+	if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r)) return (disk_t){0};
+	return (disk_t){true, r.ri_diskio_bytesread, r.ri_diskio_byteswritten};
 }
 
 int32_t apple_args(int32_t pid, void *out, int32_t capacity) {

@@ -58,6 +58,12 @@ typedef struct {
 	uint64_t cpu_nanoseconds, resident;
 } usage_t;
 
+typedef struct {
+	bool ok;
+	uint64_t read, written;
+} disk_t;
+
+disk_t apple_disk(int32_t pid);
 apple_t *apple_open(void);
 void apple_close(apple_t *a);
 void apple_chip(apple_t *a, chip_t *out);

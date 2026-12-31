@@ -146,7 +146,8 @@ func TestMouseBoundsAndHelp(t *testing.T) {
 			}
 		}
 	}
-	for _, y := range []int{0, gpuY - 1, warning, hostY - 1, hostY + 1 + len(v.host.rows), 23} {
+	ignore(39, hostY-1) // Beyond the last tab.
+	for _, y := range []int{0, gpuY - 1, warning, hostY + 1 + len(v.host.rows), 23} {
 		ignore(0, y)
 	}
 	ignore(-1, hostY)

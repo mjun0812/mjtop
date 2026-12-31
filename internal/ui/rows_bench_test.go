@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"syscall"
 	"testing"
+	"time"
 
 	"mjtop/internal/monitor"
 )
@@ -25,19 +26,42 @@ func BenchmarkRows3200(b *testing.B) {
 	for i := range s.GPUs {
 		s.GPUs[i].Clients = map[int]monitor.Client{10000 + i*4: {Memory: monitor.Num(1 << 30)}}
 	}
-	for _, mode := range []string{"Default", "Filter", "Tree", "FilteredTree", "GPUTree"} {
+	for _, mode := range []string{"Default", "Filter", "Tree", "FilteredTree", "GPUTree", "IO", "Network"} {
 		b.Run(mode, func(b *testing.B) {
+			s := s
 			v := newView()
+			var previous map[int]monitor.Transfer
+			if mode == "IO" {
+				v.selectView(monitor.IOView)
+				s.IO = make(map[int]monitor.Transfer, len(s.Processes))
+				previous = make(map[int]monitor.Transfer, len(s.Processes))
+				for pid := range s.Processes {
+					s.IO[pid] = monitor.Transfer{In: uint64(pid%117) * 4096}
+					previous[pid] = monitor.Transfer{}
+				}
+			}
+			if mode == "Network" {
+				v.selectView(monitor.NetworkView)
+				s.Interfaces = map[string]monitor.Interface{"eth0": {Index: 1}, "lo": {Index: 2}}
+			}
 			if mode == "Filter" || mode == "FilteredTree" {
 				v.host.query = "train"
 			}
 			v.host.tree = mode == "Tree" || mode == "FilteredTree"
 			v.gpu.tree = mode == "GPUTree"
+			before := s
+			before.IO = previous
+			before.Time = s.Time.Add(-time.Second)
+			if mode == "Network" {
+				before.Interfaces = map[string]monitor.Interface{"eth0": {Index: 1}, "lo": {Index: 2}}
+			}
+			v.update(before)
 			v.update(s)
 			b.ReportAllocs()
 			var start, end syscall.Rusage
 			syscall.Getrusage(syscall.RUSAGE_SELF, &start)
 			for b.Loop() {
+				v.snap = before
 				v.update(s)
 			}
 			syscall.Getrusage(syscall.RUSAGE_SELF, &end)

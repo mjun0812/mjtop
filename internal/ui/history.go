@@ -77,9 +77,13 @@ func (v *view) chart(c canvas, y, height int, hostInHeader, withCores bool) int 
 		c.put(mid, i, 1, "│", plain)
 		c.put(c.w-1, i, 1, "│", plain)
 	}
-	v.plot(c, 1, y, left, height, cpu, false, cyan)
-	v.plot(c, 1, axis+1, left, height-1, ram, true, magenta)
-	v.plot(c, 1, last, left, 1, swap, false, blue)
+	if v.host.kind == monitor.MainView {
+		v.plot(c, 1, y, left, height, cpu, false, cyan)
+		v.plot(c, 1, axis+1, left, height-1, ram, true, magenta)
+		v.plot(c, 1, last, left, 1, swap, false, blue)
+	} else {
+		v.trafficPlot(c, y, left, height)
+	}
 	v.plot(c, mid+1, y, right, height, vram, false, memColor)
 	v.plot(c, mid+1, axis+1, right, height, gpu, true, gpuColor)
 	c.rule(axis, "├─┼┤", left, right)
@@ -90,14 +94,16 @@ func (v *view) chart(c canvas, y, height int, hostInHeader, withCores bool) int 
 	} else {
 		c.rule(last+1, "╘═╧╛", left, right)
 	}
-	cpuRow := y
-	if !hostInHeader {
-		c.put(1, y, left, " "+loadLabel(s, left-2)+" ", plain)
-		cpuRow++
+	if v.host.kind == monitor.MainView {
+		cpuRow := y
+		if !hostInHeader {
+			c.put(1, y, left, " "+loadLabel(s, left-2)+" ", plain)
+			cpuRow++
+		}
+		c.put(1, cpuRow, left, " CPU: "+value(s.CPU, "%.1f%%")+" ", plain)
+		c.put(1, last-1, left, " "+memoryLabel("MEM", s.RAM, left)+" ", plain)
+		c.put(1, last, left, " "+memoryLabel("SWP", s.Swap, left)+" ", plain)
 	}
-	c.put(1, cpuRow, left, " CPU: "+value(s.CPU, "%.1f%%")+" ", plain)
-	c.put(1, last-1, left, " "+memoryLabel("MEM", s.RAM, left)+" ", plain)
-	c.put(1, last, left, " "+memoryLabel("SWP", s.Swap, left)+" ", plain)
 	memLabel, gpuLabel := "AVG GPU MEM", "AVG GPU UTL"
 	if right < 23 {
 		memLabel, gpuLabel = "AVG MEM", "AVG GPU"
@@ -119,6 +125,16 @@ func (c canvas) axis(x, y, w int) {
 }
 
 func (v *view) plot(c canvas, x, y, w, height, series int, invert bool, style tcell.Style) {
+	v.plotValues(c, x, y, w, height, invert, style, func(sec int64) monitor.Metric {
+		p := &v.history[sec%int64(len(v.history))]
+		if p.second != sec {
+			return monitor.Metric{}
+		}
+		return p.values[series]
+	})
+}
+
+func (v *view) plotValues(c canvas, x, y, w, height int, invert bool, style tcell.Style, sample func(int64) monitor.Metric) {
 	if w <= 0 {
 		return
 	}
@@ -134,9 +150,8 @@ func (v *view) plot(c canvas, x, y, w, height, series int, invert bool, style tc
 		if sec < 0 {
 			break
 		}
-		p := &v.history[sec%int64(len(v.history))]
-		m := p.values[series]
-		if p.second != sec || !m.Valid {
+		m := sample(sec)
+		if !m.Valid {
 			continue
 		}
 		level := min(height*4, max(1, int(math.Round(m.Value*float64(height)*.04))))

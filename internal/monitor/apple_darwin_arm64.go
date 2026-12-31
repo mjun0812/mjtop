@@ -36,6 +36,7 @@ type AppleSampler struct {
 
 	// Scratch space for the next read. Snapshots and previous counters own their data.
 	procBuf, commandBuf      []byte
+	netBuf                   []byte
 	spareChannels            []channel
 	channelBuf               [C.MAX_CHANNELS]C.channel_t
 	clientBuf                [C.MAX_CLIENTS]C.client_t
@@ -157,6 +158,11 @@ func (s *AppleSampler) Sample(options Options) Snapshot {
 	s.readHost(&snap)
 	s.readCoreClocks(snap.Host.Cores, options.CoreDetails.Frequency)
 	s.readProcesses(&snap, options, elapsed)
+	if options.View == NetworkView {
+		snap.Interfaces = readInterfaces(options.Reuse.Interfaces, &s.netBuf)
+	} else {
+		s.netBuf = nil
+	}
 	s.prevTime = snap.Time
 	return snap
 }
