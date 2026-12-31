@@ -149,6 +149,7 @@ type procMetadata struct {
 	user           string
 	shared         Metric
 	nextCheck      int64
+	uid            uint32
 	details        ProcessDetails
 	hasMemory      bool
 	fresh          ProcessFields
@@ -275,6 +276,9 @@ func (s *Sampler) listPIDs(from pidCursor) ([]int, error) {
 }
 
 func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
+	if len(s.users) == 0 {
+		s.users.loadLocal()
+	}
 	s.scan++
 	var stat [4096]byte
 	pids, err := s.sampleStats(stat[:], options.Force)
@@ -343,7 +347,7 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 			if kernelUser == "" {
 				var info syscall.Stat_t
 				if syscall.Stat(t.dir, &info) == nil {
-					kernelUser = s.users.lookup(info.Uid)
+					kernelUser = s.processUser(info.Uid)
 				}
 			}
 			if nameChanged || t.procMetadata != nil {
@@ -622,7 +626,8 @@ func (s *Sampler) readIdentity(t *procTicks, p *Process, fields ProcessFields, s
 		var info syscall.Stat_t
 		t.user = ""
 		if err := syscall.Stat(t.dir, &info); err == nil {
-			t.user = s.users.lookup(info.Uid)
+			t.uid = info.Uid
+			t.user = s.processUser(t.uid)
 			if t.hasMemory && shown && now >= t.nextCheck {
 				p.readDetails(t.dir, info.Uid, &s.hostBuf)
 				t.details, t.nextCheck = p.ProcessDetails, now+5
