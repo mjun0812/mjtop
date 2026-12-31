@@ -53,6 +53,68 @@ func TestTrafficProcIO(t *testing.T) {
 	}
 }
 
+func TestTrafficIORetry(t *testing.T) {
+	for _, tc := range []string{"periodic", "force", "reopen", "reuse", "missing"} {
+		t.Run(tc, func(t *testing.T) {
+			s, write := procFixture(t)
+			opts := Options{View: IOView}
+			var prev Snapshot
+			sample := func(sec int64) Snapshot {
+				snap := Snapshot{Time: time.Unix(sec, 0)}
+				s.readProcesses(&snap, opts)
+				snap.MeasureTraffic(&prev)
+				prev = snap
+				return snap
+			}
+			path := s.root + "/41/io"
+			if tc != "missing" {
+				if err := os.WriteFile(path, []byte("read_bytes: 1\nwrite_bytes: 2\n"), 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.ReadFile(path); err == nil {
+					t.Skip("requires a user subject to file permissions")
+				} else if !os.IsPermission(err) {
+					t.Fatal(err)
+				}
+			}
+			if got := sample(1000); len(got.IO) != 0 || len(got.Processes) != 1 {
+				t.Fatal(got.IO)
+			}
+			if tc != "missing" {
+				if err := os.Chmod(path, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("io", "read_bytes: 10\nwrite_bytes: 20\n")
+			sec := int64(1001)
+			switch tc {
+			case "periodic":
+				if got := sample(sec); len(got.IO) != 0 {
+					t.Fatal("retried denied I/O on the next tick")
+				}
+				sec = 1005
+			case "force":
+				opts.Force = true
+			case "reopen":
+				opts.View = MainView
+				sample(sec)
+				opts.View = IOView
+				sec++
+			case "reuse":
+				write("stat", procStat("worker", 100, 501, 8, 123))
+			}
+			if got := sample(sec).IO[41]; got.In != 10 || got.Rate.Valid {
+				t.Fatal("expected a fresh baseline", got)
+			}
+			opts.Force = false
+			write("io", "read_bytes: 13\nwrite_bytes: 25\n")
+			if got := sample(sec + 1).IO[41].Rate; got != (Rates{3, 5, true}) {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
 func TestTrafficInterfaceReset(t *testing.T) {
 	prev := Snapshot{Time: time.Unix(10, 0), Interfaces: map[string]Interface{"eth0": {Index: 1, Transfer: Transfer{In: 1, Out: 9}}}}
 	cur := Snapshot{Time: time.Unix(11, 0)}

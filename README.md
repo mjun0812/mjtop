@@ -63,4 +63,6 @@ Columns ending in `/s` show bytes per second. `I/O/s` adds reads and writes. The
 
 Each tab collects its own counters only while open. Rates need two samples. `N/A` means a value is unavailable, for example when the OS restricts access to another user's process. The I/O plot covers processes readable in consecutive samples, including those outside the current filter. It can miss short-lived processes or include work attributed to a parent, so it can differ from physical disk throughput. The two directions share a scale based on the visible peak.
 
+On Linux, mjtop retries permission-denied I/O counters every five seconds. Press `r` to retry immediately.
+
 [Development and release instructions](docs/development.md)
