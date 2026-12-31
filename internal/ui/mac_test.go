@@ -251,7 +251,7 @@ func TestMacTables(t *testing.T) {
 			"411 _windowser 697.8MiB 28.5 30.4 0.5 9d15h WindowServer",
 			"55568 mjun 1.78MiB 1.0 0.8 0.1 8h52m ControlCenter",
 			"3118 root 80KiB 0.0 0.0 0.0 9d15h /usr/libexec/TouchBarServer",
-			"",
+			"1 Main 2 I/O 3 Network",
 		}},
 		{"host", host[:6], []string{
 			"PID USER NI RES CPU%▽ MEM% TIME+ Command",
@@ -315,7 +315,7 @@ func TestMacGPUTableShare(t *testing.T) {
 	linux.update(f)
 	for _, h := range []int{24, 30, 44, 82} {
 		gpu, host := macTables(t, render(t, s, macView(f), 120, h))
-		// Leave out the headers, the gap and the footer.
+		// Leave out the headers, tabs and footer.
 		gpuRows, room := len(gpu)-2, len(gpu)-2+len(host)-2
 		if gpuRows != room/3 {
 			t.Errorf("height %d: %d of %d rows for GPU processes, want a third", h, gpuRows, room)

@@ -23,15 +23,16 @@ type view struct {
 	gpuTop         int
 	gpu, host      table
 	focus          *table
+	saved          [3]tableSettings
+	tabY           int
+	traffic        map[string]*rateHistory
 }
 
 type table struct {
+	tableSettings
+	kind                   monitor.HostView
 	mac                    bool
-	host, tree, searching  bool
-	query, savedQuery      string
-	order                  column
-	reverse                bool
-	folded                 map[int]uint64
+	host                   bool
 	clients                []gpuFields
 	records                []row
 	rows                   []*row
@@ -40,12 +41,23 @@ type table struct {
 	headerY, endY, width   int
 }
 
+type tableSettings struct {
+	tree, searching   bool
+	query, savedQuery string
+	order             column
+	reverse           bool
+	folded            map[int]uint64
+}
+
 func newView() *view {
 	v := &view{
 		layout: 'a',
-		gpu:    table{order: gpuOrder, cursor: -1, folded: make(map[int]uint64)},
-		host:   table{host: true, order: cpuOrder, cursor: -1, folded: make(map[int]uint64)},
+		tabY:   -1,
+		gpu:    table{cursor: -1, tableSettings: tableSettings{order: gpuOrder, folded: make(map[int]uint64)}},
+		host:   table{host: true, cursor: -1, tableSettings: tableSettings{order: cpuOrder, folded: make(map[int]uint64)}},
 	}
+	v.saved[monitor.IOView].order = ioOrder
+	v.saved[monitor.NetworkView].order = rxOrder
 	v.focus = &v.gpu
 	return v
 }
@@ -99,9 +111,10 @@ func Run(screen InteractiveScreen) {
 			pending = nil
 			continue
 		case snap := <-samples:
-			spare = monitor.Buffers{Processes: v.snap.Processes, Cores: v.snap.Host.Cores}
+			spare = v.snap.Buffers()
 			v.update(snap)
 		case event := <-events:
+			before := v.host.kind
 			switch e := event.(type) {
 			case nil, *tcell.EventError:
 				return
@@ -123,6 +136,10 @@ func Run(screen InteractiveScreen) {
 			default:
 				continue
 			}
+			if before != v.host.kind {
+				options = v.sampleOptions()
+				pending = requests
+			}
 		}
 		v.draw(screen)
 		screen.Show()
@@ -132,6 +149,9 @@ func Run(screen InteractiveScreen) {
 func (v *view) sampleOptions() monitor.Options {
 	visible := make(map[int]bool, v.gpu.page+v.host.page)
 	for _, t := range []*table{&v.gpu, &v.host} {
+		if t.kind == monitor.NetworkView {
+			continue
+		}
 		for i := t.top; i < min(len(t.rows), t.top+t.page); i++ {
 			visible[t.rows[i].PID] = true
 		}
@@ -141,6 +161,7 @@ func (v *view) sampleOptions() monitor.Options {
 		ancestors = v.gpu.sortFields()
 	}
 	return monitor.Options{
+		View:        v.host.kind,
 		CoreDetails: v.coreDetails, PCIeThroughput: v.pcieThroughput, VisiblePIDs: visible,
 		HostFields: v.host.processFields(), GPUFields: v.gpu.processFields(),
 		GPUAncestorFields: ancestors,
@@ -148,6 +169,9 @@ func (v *view) sampleOptions() monitor.Options {
 }
 
 func (t *table) processFields() monitor.ProcessFields {
+	if t.kind == monitor.NetworkView {
+		return 0
+	}
 	fields := t.sortFields()
 	if t.query != "" {
 		fields |= monitor.ProcessUser | monitor.ProcessCommand
@@ -168,10 +192,26 @@ func (t *table) sortFields() monitor.ProcessFields {
 }
 
 func (v *view) update(s monitor.Snapshot) {
+	if s.IO != nil || s.Interfaces != nil {
+		s.MeasureTraffic(&v.snap)
+	}
 	v.snap = s
 	v.history.add(s)
+	v.addTraffic()
 	v.gpu.rebuild(s)
 	v.host.rebuild(s)
+}
+
+func (v *view) selectView(kind monitor.HostView) {
+	t := &v.host
+	v.focus = t
+	if kind == t.kind {
+		return
+	}
+	v.saved[t.kind] = t.tableSettings
+	t.kind, t.tableSettings = kind, v.saved[kind]
+	v.traffic = nil
+	t.reset(v.snap)
 }
 
 func (v *view) mouse(e *tcell.EventMouse) bool {
@@ -179,6 +219,19 @@ func (v *view) mouse(e *tcell.EventMouse) bool {
 		return false
 	}
 	x, y := e.Position()
+	if y >= 0 && y == v.tabY && x >= 0 && x < v.host.width && e.Buttons() == tcell.Button1 {
+		for i, label := range tabs {
+			if x < len(label) {
+				if monitor.HostView(i) == v.host.kind && v.focus == &v.host {
+					return false
+				}
+				v.selectView(monitor.HostView(i))
+				return true
+			}
+			x -= len(label)
+		}
+		return false
+	}
 	for _, t := range []*table{&v.gpu, &v.host} {
 		if x < 0 || x >= t.width || y < t.headerY || y >= t.endY {
 			continue
@@ -275,6 +328,8 @@ func (v *view) key(k *tcell.EventKey) bool {
 		t.pan += 4
 	case tcell.KeyRune:
 		switch k.Rune() {
+		case '1', '2', '3':
+			v.selectView(monitor.HostView(k.Rune() - '1'))
 		case 'q':
 			return true
 		case 'h', '?':
@@ -318,6 +373,12 @@ func (v *view) key(k *tcell.EventKey) bool {
 func (t *table) search() { t.searching, t.savedQuery = true, t.query }
 
 func (t *table) toggleTree(s monitor.Snapshot) {
+	if t.kind == monitor.NetworkView {
+		return
+	}
+	if t.folded == nil {
+		t.folded = make(map[int]uint64)
+	}
 	t.tree = !t.tree
 	clear(t.folded)
 	t.reset(s)

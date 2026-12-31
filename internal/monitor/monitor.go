@@ -89,6 +89,9 @@ type Snapshot struct {
 	Host                      Host
 	GPUs                      []GPU
 	Processes                 map[int]Process
+	IO                        map[int]Transfer
+	Interfaces                map[string]Interface
+	ProcessRate               Rates
 	GPUError, GPUProcessError string
 	HostProcessError          string
 }
@@ -100,6 +103,7 @@ type Sampler struct {
 	users                    userNames
 	hz                       float64
 	hostBuf                  bytes.Buffer
+	netBuf                   []byte
 	pids                     []int
 	prevCPU                  []cpuHistory
 	cpuScan                  uint64
@@ -116,8 +120,14 @@ type CoreDetails struct {
 
 // Buffers may be reused only once the UI has replaced the entire snapshot.
 type Buffers struct {
-	Processes map[int]Process
-	Cores     []Core
+	Processes  map[int]Process
+	Cores      []Core
+	IO         map[int]Transfer
+	Interfaces map[string]Interface
+}
+
+func (s *Snapshot) Buffers() Buffers {
+	return Buffers{Processes: s.Processes, Cores: s.Host.Cores, IO: s.IO, Interfaces: s.Interfaces}
 }
 
 // ProcessFields selects extra offscreen reads needed to filter or sort a table.
@@ -131,6 +141,7 @@ const (
 )
 
 type Options struct {
+	View                  HostView
 	PCIeThroughput        bool
 	Force                 bool
 	CoreDetails           CoreDetails
@@ -158,6 +169,11 @@ func (s *Sampler) Sample(options Options) Snapshot {
 	s.readHost(&snap)
 	s.readCoreDetails(&snap.Host, options.CoreDetails)
 	s.readProcesses(&snap, options)
+	if options.View == NetworkView {
+		snap.Interfaces = readInterfaces(options.Reuse.Interfaces, &s.netBuf)
+	} else {
+		s.netBuf = nil
+	}
 	return snap
 }
 

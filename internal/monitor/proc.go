@@ -6,11 +6,14 @@ import (
 	"encoding/binary"
 	"os"
 	"os/user"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"unicode"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 func (s *Sampler) readHost(snap *Snapshot) {
@@ -63,10 +66,13 @@ func decimal(str string) Metric {
 	return Num(v)
 }
 
+// A denied I/O file needs a retry schedule but never holds a descriptor.
+const ioDenied = -2
+
 type procTicks struct {
 	start, ticks, seen uint64
 	dir, comm, command string
-	fd                 int
+	fd, ioFD           int
 	*procMetadata
 }
 
@@ -102,6 +108,9 @@ func (s *Sampler) closeProcFiles() {
 func (t *procTicks) close() {
 	if t.fd >= 0 {
 		syscall.Close(t.fd)
+	}
+	if t.ioFD >= 0 {
+		syscall.Close(t.ioFD)
 	}
 	t.dropMetadata()
 }
@@ -177,6 +186,9 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 	if snap.Processes == nil {
 		snap.Processes = make(map[int]Process, len(pids))
 	}
+	if options.View == IOView {
+		snap.prepareIO(options.Reuse.IO, len(pids))
+	}
 	hostFields := options.HostFields
 	if options.Force || options.VisiblePIDs == nil {
 		hostFields = allProcessFields
@@ -189,7 +201,7 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 	for _, pid := range pids {
 		t := s.prevTicks[pid]
 		if t == nil {
-			t = &procTicks{dir: s.root + "/" + strconv.Itoa(pid), fd: -1}
+			t = &procTicks{dir: s.root + "/" + strconv.Itoa(pid), fd: -1, ioFD: -1}
 			s.prevTicks[pid] = t
 		}
 		rec, ok := parseStat(t.readStat(stat[:], s.statLimit))
@@ -215,6 +227,7 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 		}
 		hasMemory := p.Virtual.Value > 0
 		nameChanged := !same || t.comm != string(rec.comm)
+		refresh := (now+int64(pid))/5 != (previous+int64(pid))/5
 		if nameChanged {
 			t.comm = string(rec.comm)
 		}
@@ -251,7 +264,7 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 			}
 			// Partial reads never postpone the staggered five-second refresh.
 			t.fresh = requested
-			if changed || (now+int64(pid))/5 != (previous+int64(pid))/5 {
+			if changed || refresh {
 				t.fresh = allProcessFields
 			}
 			if t.fresh&(ProcessUser|ProcessCommand) != 0 {
@@ -278,6 +291,24 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 			p.RAM = Num(100 * p.Resident.Value / total.Value)
 		}
 		t.start, t.ticks, t.seen = p.Start, rec.ticks, s.scan
+		if t.ioFD != -1 && (snap.IO == nil || !same) {
+			if t.ioFD >= 0 {
+				syscall.Close(t.ioFD)
+			}
+			t.ioFD = -1
+		}
+		if snap.IO != nil && (t.ioFD != ioDenied || refresh || options.Force) {
+			limit := 0
+			if same {
+				limit = s.statLimit
+			}
+			data, err := readCachedWithError(&t.ioFD, t.dir, "/io", stat[:], limit)
+			if err == syscall.EACCES || err == syscall.EPERM {
+				t.ioFD = ioDenied
+			} else if io, ok := parseIO(data); ok {
+				snap.IO[pid] = io
+			}
+		}
 		snap.Processes[pid] = p
 	}
 	for pid, t := range s.prevTicks {
@@ -297,6 +328,22 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 		s.refreshGPUIdentities(snap, extra, options.GPUAncestorFields&extra)
 	}
 	s.prevTime = snap.Time
+}
+
+func parseIO(data []byte) (Transfer, bool) {
+	// rchar/wchar include pipes and cache hits. Only count storage I/O.
+	var io Transfer
+	var read, written bool
+	for line := range bytes.Lines(data) {
+		key, value, _ := bytes.Cut(line, []byte(":"))
+		switch string(key) {
+		case "read_bytes":
+			io.In, read = procUint(bytes.TrimSpace(value))
+		case "write_bytes":
+			io.Out, written = procUint(bytes.TrimSpace(value))
+		}
+	}
+	return io, read && written
 }
 
 // Resolve this sample's GPU clients and parents after the stat pass. Searching
@@ -339,28 +386,51 @@ func (t *procTicks) readStat(buf []byte, limit int) []byte {
 }
 
 func readCached(cached *int, dir, name string, buf []byte, limit int) []byte {
+	data, _ := readCachedWithError(cached, dir, name, buf, limit)
+	return data
+}
+
+func readCachedWithError(cached *int, dir, name string, buf []byte, limit int) ([]byte, error) {
 	if *cached >= 0 {
 		if n, err := syscall.Pread(*cached, buf, 0); err == nil && n > 0 {
-			return buf[:n]
+			return buf[:n], nil
 		}
 		syscall.Close(*cached)
-		*cached = -1
 	}
-	fd, err := syscall.Open(dir+name, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	*cached = -1
+	fd, err := openSampleFile(dir, name, buf)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	n, err := syscall.Pread(fd, buf, 0)
 	if err != nil || n == 0 {
 		syscall.Close(fd)
-		return nil
+		return nil, err
 	}
 	if fd < limit {
 		*cached = fd
 	} else {
 		syscall.Close(fd)
 	}
-	return buf[:n]
+	return buf[:n], nil
+}
+
+func openSampleFile(dir, name string, buf []byte) (int, error) {
+	const flags = syscall.O_RDONLY | syscall.O_CLOEXEC
+	if runtime.GOOS != "linux" {
+		return syscall.Open(dir+name, flags, 0)
+	}
+	// syscall.Open allocates a NUL-terminated path even on permission failures.
+	// The read buffer is free until openat returns.
+	path := append(buf[:0], dir...)
+	path = append(path, name...)
+	path = append(path, 0)
+	cwd := unix.AT_FDCWD
+	fd, _, errno := syscall.Syscall6(unix.SYS_OPENAT, uintptr(cwd), uintptr(unsafe.Pointer(&path[0])), flags, 0, 0, 0)
+	if errno != 0 {
+		return -1, errno
+	}
+	return int(fd), nil
 }
 
 func (s *Sampler) readIdentity(t *procTicks, p *Process, fields ProcessFields, shown, keepCommand bool, now int64) {

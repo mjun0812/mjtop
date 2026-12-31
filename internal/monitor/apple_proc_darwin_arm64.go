@@ -34,6 +34,9 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 	if snap.Processes == nil {
 		snap.Processes = make(map[int]Process, len(list))
 	}
+	if options.View == IOView {
+		snap.prepareIO(options.Reuse.IO, len(list))
+	}
 	// A GPU search matches clients only. Ordering a tree by command also
 	// compares parents, which can be anywhere in the process list.
 	allCommands := options.Force || (options.HostFields|options.GPUAncestorFields)&ProcessCommand != 0
@@ -77,6 +80,11 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 			p.RAM = Num(100 * p.Resident.Value / s.ram)
 		}
 		t.cpuTime, t.seen = p.CPUTime, s.scan
+		if snap.IO != nil && canInspect {
+			if disk := C.apple_disk(C.int32_t(pid)); disk.ok {
+				snap.IO[pid] = Transfer{In: uint64(disk.read), Out: uint64(disk.written)}
+			}
+		}
 		snap.Processes[pid] = p
 	}
 	for pid, t := range s.procs {

@@ -92,6 +92,19 @@ func (v *view) draw(screen Screen) {
 			}
 		}
 		y = v.chart(c, y, height, hostInHeader, grid.rows > 0)
+	} else if full && h >= 32 && len(v.snap.GPUs) == 0 && v.host.kind != monitor.MainView {
+		c.rule(y, "╒═╤╕", w-2)
+		y++
+		for row := y; row <= y+2*maxChartHeight; row++ {
+			c.put(0, row, 1, "│", plain)
+			c.put(w-1, row, 1, "│", plain)
+		}
+		v.trafficPlot(c, y, w-2, maxChartHeight)
+		c.rule(y+maxChartHeight, "├─┼┤", w-2)
+		c.axis(1, y+maxChartHeight, w-2)
+		y += 2*maxChartHeight + 1
+		c.rule(y, "╘═╧╛", w-2)
+		y++
 	} else if h-y >= 12 {
 		y = v.compactHost(c, y, hostInHeader)
 	} else if h-y >= 10 {

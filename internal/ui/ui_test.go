@@ -192,9 +192,9 @@ func TestFramelessTablesResize(t *testing.T) {
 				}
 			}
 			host := y + 1 + v.gpu.page + 1
-			if lines[host-2] == "" || lines[host-1] != "" ||
+			if lines[host-2] == "" || lines[host-1] != " 1 Main  2 I/O  3 Network" ||
 				!strings.HasPrefix(lines[host], "   PID  USER") || !strings.HasPrefix(lines[host+1], "1290456 ") {
-				t.Fatalf("expected one blank line, host header and first process at %dx%d\n%s", tc.w, tc.h, text)
+				t.Fatalf("expected tabs, host header and first process at %dx%d\n%s", tc.w, tc.h, text)
 			}
 		}
 	}
@@ -266,7 +266,7 @@ func TestGPUProcessError(t *testing.T) {
 		v.update(f)
 		text := render(t, s, v, 40, 24)
 		gpu, host := splitProcesses(t, text)
-		if strings.Count(gpu, f.GPUProcessError) != 1 || !strings.HasSuffix(gpu, f.GPUProcessError+"\n") || strings.Contains(gpu, "No running") ||
+		if strings.Count(gpu, f.GPUProcessError) != 1 || !strings.HasSuffix(gpu, f.GPUProcessError+"\n 1 Main  2 I/O  3 Network") || strings.Contains(gpu, "No running") ||
 			strings.Contains(gpu, "1290456") != partial || !strings.Contains(host, "1290456") {
 			t.Fatal(text)
 		}
@@ -284,7 +284,7 @@ func TestProcessGapShortScreens(t *testing.T) {
 			text := render(t, s, v, 40, h)
 			gpu, host := splitProcesses(t, text)
 			wantGap := h >= 7 && (warning == "" || h >= 8)
-			if strings.HasSuffix(gpu, "\n") != wantGap || strings.HasSuffix(gpu, "\n\n") ||
+			if strings.HasSuffix(gpu, "\n 1 Main  2 I/O  3 Network") != wantGap || strings.HasSuffix(gpu, "\n") ||
 				!strings.Contains(gpu, "1290456") || !strings.Contains(host, "1290456") || !strings.HasSuffix(host, "q Quit") ||
 				(warning != "" && h >= 6 && !strings.Contains(gpu, warning)) {
 				t.Fatalf("expected gap=%t, one process per table and footer at %d rows\n%s", wantGap, h, text)

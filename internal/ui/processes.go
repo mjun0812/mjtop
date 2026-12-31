@@ -46,6 +46,24 @@ func (v *view) processes(c canvas, y int) {
 		c.put(0, y, c.w, "! "+v.snap.GPUProcessError, yellow)
 		y++
 	}
+	v.tabY = -1
+	if gap > 0 {
+		v.tabY = y
+		x := 0
+		for i, label := range tabs {
+			style := plain
+			if monitor.HostView(i) == v.host.kind {
+				style = hostHeader
+			}
+			c.put(x, y, c.w-x, label, style)
+			x += len(label)
+		}
+		if v.host.kind != monitor.MainView && c.w >= 58 {
+			s := v.snap.Host
+			status := "CPU " + value(s.CPU, "%.1f%%") + "  MEM " + value(s.RAM.Percent(), "%.1f%%")
+			c.put(c.w-len(status), y, len(status), status, plain)
+		}
+	}
 	v.processTable(c, y+gap, &v.host)
 }
 
@@ -84,11 +102,19 @@ func (t *table) columnAt(x int) column {
 		}
 		x -= w + 1
 	}
-	return commandOrder
+	return cols[len(cols)-1]
 }
 
 func (t *table) emptyMessage(s monitor.Snapshot) string {
 	switch {
+	case t.kind == monitor.NetworkView:
+		if t.query != "" {
+			return "No matching interfaces"
+		}
+		if s.Interfaces == nil {
+			return "Interface data unavailable"
+		}
+		return "No interfaces"
 	case !t.host && s.GPUProcessError != "":
 		return s.GPUProcessError
 	case t.query != "":
@@ -107,7 +133,7 @@ func (t *table) emptyMessage(s monitor.Snapshot) string {
 func (t *table) direction() string {
 	desc := true
 	switch t.order {
-	case gpuOrder, pidOrder, userOrder, priorityOrder, niceOrder, stateOrder, commandOrder:
+	case gpuOrder, pidOrder, userOrder, priorityOrder, niceOrder, stateOrder, commandOrder, interfaceOrder, addressOrder:
 		desc = false
 	}
 	if desc != t.reverse {
@@ -128,6 +154,33 @@ func (t *table) widths(w int) []int {
 		user = 6
 	case w < 36:
 		user = 0
+	}
+	if t.kind == monitor.IOView {
+		total, combined := 0, 0
+		if w >= 46 {
+			combined = 7
+		}
+		if w >= 67 {
+			total = 7
+		}
+		return []int{pid, user, 7, 7, combined, total, total}
+	}
+	if t.kind == monitor.NetworkView {
+		name, state, total, speed := 10, 0, 0, 0
+		if w >= 34 {
+			state = 5
+		}
+		// Leave 15 cells for a full IPv4 address before adding both totals.
+		if w >= 64 {
+			total = 7
+		}
+		if w >= 77 {
+			speed = 9
+		}
+		if w >= 86 {
+			name = 16
+		}
+		return []int{name, state, 7, 7, total, total, speed}
 	}
 	if t.host {
 		var pri, nice, virt, res, shr, cpuTime int
@@ -191,10 +244,19 @@ func (v *view) processLine(c canvas, y int, t *table, widths []int, i int) {
 		c.fill(0, y, c.w, ' ', base)
 	}
 	var r processRow
-	if !header {
+	network := t.kind == monitor.NetworkView
+	var nic monitor.Interface
+	var io monitor.Transfer
+	var readable bool
+	if !header && network {
+		nic = v.snap.Interfaces[t.rows[i].text]
+	} else if !header {
 		r.row = t.rows[i]
 		p := v.snap.Processes[r.row.PID]
 		r.Process = &p
+		if t.kind == monitor.IOView {
+			io, readable = v.snap.IO[r.row.PID]
+		}
 	}
 	x := 0
 	cols := t.columns()
@@ -212,7 +274,7 @@ func (v *view) processLine(c canvas, y int, t *table, widths []int, i int) {
 			}
 			// Reserve the arrow even when unsorted. The padding keeps the
 			// table's background, including when the arrow uses the gap.
-			if col != userOrder {
+			if col != userOrder && col != interfaceOrder {
 				start += max(0, w-len(label)-1)
 			}
 			style := base
@@ -223,30 +285,60 @@ func (v *view) processLine(c canvas, y int, t *table, widths []int, i int) {
 			c.put(start, y, x-start, label, style)
 			continue
 		}
-		text := r.field(col, w)
-		if col != userOrder {
+		var text string
+		style := base
+		if network {
+			text, style = interfaceField(t.rows[i].text, nic, col)
+		} else if t.kind == monitor.IOView && isIOColumn(col) {
+			if readable {
+				text, style = transferField(transferMetric(io, col), col)
+			} else {
+				text, style = "N/A", dim
+			}
+		} else {
+			text = r.field(col, w)
+			if !selected {
+				style = r.fieldStyle(col, v.snap.User)
+			}
+		}
+		if col != userOrder && col != interfaceOrder {
 			text = right(text, w)
 		}
 		if !selected && (col == virtOrder || col == resOrder || col == shrOrder || col == cpuTimeOrder) {
 			c.hostNumber(start, y, col, text)
 			continue
 		}
-		style := base
-		if !selected {
-			style = r.fieldStyle(col, v.snap.User)
+		if selected {
+			style = base
 		}
 		c.put(start, y, w, text, style)
 	}
 	if header {
-		label := string(commandOrder)
-		if t.order == commandOrder {
+		last := cols[len(cols)-1]
+		label := string(last)
+		if t.order == last {
 			if c.w-x <= len(label) {
-				label = "Cmd"[:min(3, max(0, c.w-x-1))]
+				label = "Cmd"
+				if network {
+					label = "IP"
+				}
+				label = label[:min(len(label), max(0, c.w-x-1))]
 			}
 			label += t.direction()
 			base = highlight
 		}
 		c.put(x, y, c.w-x, label, base)
+		return
+	}
+	if network {
+		text := "-"
+		if nic.Address.IsValid() {
+			text = nic.Address.String()
+			if len(text) > c.w-x {
+				text = "…"
+			}
+		}
+		c.put(x, y, c.w-x, text, base)
 		return
 	}
 	t.command(c, x, y, &r, base)
@@ -506,9 +598,10 @@ func processMemory(m monitor.Metric) string {
 func (v *view) footer(c canvas) {
 	y := c.h - 1
 	c.put(0, y, c.w, strings.Repeat(" ", c.w), highlight)
-	active, target, other := "▶ GPU", "All", &v.host
+	host := [...]string{"All", "I/O", "Net"}[v.host.kind]
+	active, target, other := "▶ GPU", host, &v.host
 	if v.focus.host {
-		active, target, other = "▶ All", "GPU", &v.gpu
+		active, target, other = "▶ "+host, "GPU", &v.gpu
 	}
 	if v.focus.searching {
 		prompt := active + " Find: " + v.focus.query
@@ -533,11 +626,14 @@ func (v *view) footer(c canvas) {
 	if room >= 16 {
 		keys = append(keys, "/", "Find")
 	}
-	if room >= 24 {
+	if room >= 24 && v.focus.kind != monitor.NetworkView {
 		keys = append(keys, "t", "Tree")
 	}
 	if room >= 51 {
-		keys = append(keys, "I", "Invert", "←→", "Cmd")
+		keys = append(keys, "I", "Invert")
+		if v.focus.kind != monitor.NetworkView {
+			keys = append(keys, "←→", "Cmd")
+		}
 	}
 	if room >= 8 {
 		keys = append(keys, "h", "Help")
@@ -561,7 +657,7 @@ func (t *table) status(width int) string {
 	}
 	// A resize can hide the sort column without changing the order.
 	widths := t.widths(width)
-	if t.order != commandOrder && widths[slices.Index(t.columns(), t.order)] == 0 {
+	if i := slices.Index(t.columns(), t.order); i < len(widths) && widths[i] == 0 {
 		info += " " + string(t.order) + t.direction()
 	}
 	if t.query != "" {
@@ -574,10 +670,11 @@ func (c canvas) help() {
 	lines := []string{
 		"MJTOP  ·  read-only",
 		"CPU cores → GPU → All processes",
-		"Tab       Focus GPU / all processes",
+		"1 2 3     Main / I/O / Network",
+		"Tab       Focus GPU / lower table",
 		"▶         Active table in footer",
 		"TIME      Elapsed    TIME+  CPU time",
-		"↑ ↓ j k   Select process",
+		"↑ ↓ j k   Select process or interface",
 		"PgUp/Dn   Move one page",
 		"Home End  First / last",
 		"← →       Scroll command",
@@ -585,7 +682,7 @@ func (c canvas) help() {
 		"I         Reverse sort",
 		"Click     Sort/reverse header, pick row",
 		"Wheel     Scroll 3 rows under pointer",
-		"/ F3      Filter PID, user, command",
+		"/ F3      Filter processes or interfaces",
 		"Enter     Keep filter",
 		"Esc       Cancel / clear filter",
 		"t F5      Tree with ancestors",
@@ -595,6 +692,10 @@ func (c canvas) help() {
 		"r         Refresh",
 		"N/A       No sample   -  No GPU",
 		"q F10 Ctrl-C   Quit",
+		"I/O       Readable process totals",
+		"Network   Select an interface for RX/TX",
+		"/s        Bytes per second; K/M/G are binary",
+		"Rates     Need two samples on the tab",
 	}
 	for i, line := range lines {
 		if i >= c.h-1 {
