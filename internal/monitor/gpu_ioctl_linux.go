@@ -140,6 +140,9 @@ func (g *gpuSource) readGPUs(s *Snapshot, options Options) {
 		return
 	}
 	s.GPUs = options.Reuse.prepareGPUs(len(g.devices))
+	if options.PCIeThroughput {
+		g.readThroughput(s.GPUs)
+	}
 	for i := range g.devices {
 		d := &g.devices[i]
 		dst := &s.GPUs[i]
@@ -191,9 +194,6 @@ func (g *gpuSource) readGPUs(s *Snapshot, options Options) {
 				g.layout.applyPerf(g.perf[16:], dst)
 			}
 		}
-	}
-	if options.PCIeThroughput {
-		g.readThroughput(s.GPUs)
 	}
 }
 

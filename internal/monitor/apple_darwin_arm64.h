@@ -43,6 +43,7 @@ typedef struct {
 	uint64_t id;
 	int64_t nanoseconds; // GPU time of the command queues that are still open.
 	int32_t pid;
+	bool shared;
 } client_t;
 
 typedef struct {
@@ -54,16 +55,11 @@ typedef struct {
 } counts_t;
 
 typedef struct {
-	bool ok;
+	bool can_inspect, ok, disk_ok;
 	uint64_t cpu_nanoseconds, resident;
+	uint64_t read, written;
 } usage_t;
 
-typedef struct {
-	bool ok;
-	uint64_t read, written;
-} disk_t;
-
-disk_t apple_disk(int32_t pid);
 apple_t *apple_open(void);
 void apple_close(apple_t *a);
 void apple_chip(apple_t *a, chip_t *out);
@@ -79,7 +75,7 @@ int32_t apple_cpus(apple_t *a, cpu_t *out, int32_t max);
 int64_t apple_gpu_memory(apple_t *a); // -1 if unknown.
 uint64_t apple_memory_used(apple_t *a);
 counts_t apple_counts(apple_t *a);
-usage_t apple_usage(apple_t *a, int32_t pid, bool can_inspect);
+void apple_usages(apple_t *a, const void *processes, int32_t count, bool disk, usage_t *out);
 // Returns the bytes written or a larger capacity to retry with.
 int32_t apple_args(int32_t pid, void *out, int32_t capacity);
 uint64_t apple_graphics_memory(apple_t *a, int32_t pid);

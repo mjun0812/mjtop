@@ -65,10 +65,18 @@ typedef struct {
 	uint32_t keys[MAX_SENSORS];
 } smc_sensors_t;
 
+typedef struct {
+	io_registry_entry_t entry;
+	uint64_t id;
+} gpu_child_t;
+
 struct apple {
 	mach_port_t host, processors;
 	mach_timebase_info_data_t timebase;
 	io_service_t gpu;
+	io_iterator_t gpu_children;
+	int32_t child_count;
+	gpu_child_t children[MAX_CLIENTS];
 	struct {
 		IOReportSubscriptionRef subscription;
 		CFMutableDictionaryRef channels;
@@ -86,6 +94,7 @@ static void open_reports(apple_t *a);
 static void open_smc(apple_t *a);
 static void open_hid(apple_t *a);
 static void open_ledger(apple_t *a);
+static void close_children(apple_t *a);
 
 apple_t *apple_open(void) {
 	apple_t *a = calloc(1, sizeof *a);
@@ -205,10 +214,17 @@ void apple_close(apple_t *a) {
 	CFRelease(a->hid_gpu_temps);
 	CFRelease(a->hid);
 	IOServiceClose(a->smc);
+	close_children(a);
 	IOObjectRelease(a->gpu);
 	mach_port_deallocate(mach_task_self(), a->processors);
 	mach_port_deallocate(mach_task_self(), a->host);
 	free(a);
+}
+
+static void close_children(apple_t *a) {
+	while (a->child_count) IOObjectRelease(a->children[--a->child_count].entry);
+	if (a->gpu_children) IOObjectRelease(a->gpu_children);
+	a->gpu_children = IO_OBJECT_NULL;
 }
 
 static CFTypeRef property(io_registry_entry_t entry, CFStringRef key) {
@@ -292,37 +308,81 @@ int32_t apple_channels(apple_t *a, int32_t report, channel_t *out, names_t *name
 	return count;
 }
 
+static bool cache_children(apple_t *a);
+static bool read_client(gpu_child_t *child, client_t *out);
+
 int32_t apple_clients(apple_t *a, client_t *out, int32_t max) {
+	int32_t count = 0;
+	if (cache_children(a)) {
+		for (int32_t i = 0; i < a->child_count && count < max; i++) {
+			if (read_client(&a->children[i], &out[count])) count++;
+		}
+		return count;
+	}
+
+	// If the child list changed during enumeration or didn't fit, use a
+	// snapshot. The limit applies to clients with queues, not all children.
+	close_children(a);
 	io_iterator_t children;
 	if (IORegistryEntryGetChildIterator(a->gpu, kIOServicePlane, &children) != KERN_SUCCESS) return 0;
-	int32_t count = 0;
-	for (io_registry_entry_t child; count < max && (child = IOIteratorNext(children)); IOObjectRelease(child)) {
-		// Most clients never open a command queue, so they cannot use the GPU.
-		CFArrayRef queues = property(child, CFSTR("AppUsage"));
-		if (!queues) continue;
-		CFIndex n = CFArrayGetCount(queues);
-		if (!n) {
-			CFRelease(queues);
-			continue;
-		}
-		CFStringRef creator = property(child, CFSTR("IOUserClientCreator")); // "pid 123, name"
+	for (io_registry_entry_t entry; count < max && (entry = IOIteratorNext(children)); IOObjectRelease(entry)) {
+		gpu_child_t child = {.entry = entry};
+		if (read_client(&child, &out[count])) count++;
+	}
+	IOObjectRelease(children);
+	return count;
+}
+
+static bool cache_children(apple_t *a) {
+	// The flat registry iterator tracks changes to the live child array.
+	// An empty iterator may never have attached to an array.
+	if (a->child_count && IOIteratorIsValid(a->gpu_children)) return true;
+	close_children(a);
+	if (IORegistryEntryCreateIterator(a->gpu, kIOServicePlane, 0, &a->gpu_children) != KERN_SUCCESS) return false;
+	while (a->child_count < MAX_CLIENTS) {
+		io_registry_entry_t entry = IOIteratorNext(a->gpu_children);
+		if (!entry) return IOIteratorIsValid(a->gpu_children);
+		a->children[a->child_count++] = (gpu_child_t){.entry = entry};
+	}
+	return false;
+}
+
+static bool read_client(gpu_child_t *child, client_t *out) {
+	// Queues can open and close without changing the registry.
+	CFArrayRef queues = property(child->entry, CFSTR("AppUsage"));
+	if (!queues) return false;
+	CFIndex n = CFArrayGetCount(queues);
+	if (!n) {
+		CFRelease(queues);
+		return false;
+	}
+	if (!child->id) IORegistryEntryGetRegistryEntryID(child->entry, &child->id);
+	client_t client = {.id = child->id};
+	// Only a shared user client can reopen with another creator. Registry
+	// IDs, unlike positions in the iterator, are stable for the client's life.
+	if (client.id && out->id == client.id && !out->shared) {
+		client.pid = out->pid;
+	} else {
+		CFStringRef creator = property(child->entry, CFSTR(kIOUserClientCreatorKey)); // "pid 123, name"
 		char text[64] = "";
 		if (creator) {
 			CFStringGetCString(creator, text, sizeof text, kCFStringEncodingUTF8);
 			CFRelease(creator);
 		}
-		client_t client = {0};
-		if (sscanf(text, "pid %d", &client.pid) == 1) {
-			IORegistryEntryGetRegistryEntryID(child, &client.id);
-			for (CFIndex i = 0; i < n; i++) {
-				client.nanoseconds += integer(CFArrayGetValueAtIndex(queues, i), CFSTR("accumulatedGPUTime"), 0);
-			}
-			out[count++] = client;
+		if (sscanf(text, "pid %d", &client.pid) != 1) {
+			CFRelease(queues);
+			return false;
 		}
-		CFRelease(queues);
+		CFTypeRef shared = property(child->entry, CFSTR(kIOUserClientSharedInstanceKey));
+		client.shared = shared != NULL;
+		if (shared) CFRelease(shared);
 	}
-	IOObjectRelease(children);
-	return count;
+	for (CFIndex i = 0; i < n; i++) {
+		client.nanoseconds += integer(CFArrayGetValueAtIndex(queues, i), CFSTR("accumulatedGPUTime"), 0);
+	}
+	*out = client;
+	CFRelease(queues);
+	return true;
 }
 
 static int32_t read_sensors(apple_t *a, const smc_sensors_t *sensors, double *out, int32_t max) {
@@ -389,33 +449,52 @@ counts_t apple_counts(apple_t *a) {
 	return (counts_t){info.task_count, info.thread_count};
 }
 
-static bool read_ledger(int32_t pid, struct ledger_entry *out) {
-	int count = MAX_LEDGER;
+static bool read_ledger(int32_t pid, struct ledger_entry *out, int last) {
+	// The kernel builds only the requested prefix, even for a long ledger.
+	int count = last + 1;
 	return ledger(LEDGER_ENTRIES, (caddr_t)(intptr_t)pid, (caddr_t)out, (caddr_t)&count) == 0;
 }
 
-usage_t apple_usage(apple_t *a, int32_t pid, bool can_inspect) {
-	uint64_t ticks, resident;
+static usage_t apple_usage(apple_t *a, int32_t pid, bool can_inspect, bool disk) {
+	usage_t usage = {.can_inspect = can_inspect};
+	uint64_t ticks;
 	struct proc_taskinfo info;
-	struct ledger_entry entries[MAX_LEDGER];
-	if (can_inspect && proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof info) == sizeof info) {
+	struct rusage_info_v2 r;
+	if (disk && can_inspect && proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r) == 0) {
+		usage.disk_ok = true;
+		usage.read = r.ri_diskio_bytesread;
+		usage.written = r.ri_diskio_byteswritten;
+	}
+	// A live task's rusage includes the same CPU ticks and resident bytes
+	// as task info. A zombie only has saved rusage, not a live task.
+	if (usage.disk_ok && !r.ri_proc_exit_abstime) {
+		ticks = r.ri_user_time + r.ri_system_time;
+		usage.resident = r.ri_resident_size;
+	} else if (can_inspect && proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof info) == sizeof info) {
 		ticks = info.pti_total_user + info.pti_total_system;
-		resident = info.pti_resident_size;
-	} else if (read_ledger(pid, entries)) {
+		usage.resident = info.pti_resident_size;
+	} else {
+		struct ledger_entry entries[MAX_LEDGER];
+		if (!read_ledger(pid, entries, MAX(a->ledger.cpu_time, a->ledger.phys_mem))) return usage;
 		// Only root can read the task info of another user's process. The CPU
 		// time here is usually a few percent low, and 8% to 14% for WindowServer.
 		ticks = entries[a->ledger.cpu_time].balance;
-		resident = entries[a->ledger.phys_mem].balance;
-	} else {
-		return (usage_t){0};
+		usage.resident = entries[a->ledger.phys_mem].balance;
 	}
-	return (usage_t){true, ticks * a->timebase.numer / a->timebase.denom, resident};
+	usage.ok = true;
+	usage.cpu_nanoseconds = ticks * a->timebase.numer / a->timebase.denom;
+	return usage;
 }
 
-disk_t apple_disk(int32_t pid) {
-	struct rusage_info_v2 r;
-	if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&r)) return (disk_t){0};
-	return (disk_t){true, r.ri_diskio_bytesread, r.ri_diskio_byteswritten};
+// Read the KERN_PROC_ALL list in one pass across the cgo boundary.
+void apple_usages(apple_t *a, const void *processes, int32_t count, bool disk, usage_t *out) {
+	const struct kinfo_proc *list = processes;
+	uid_t uid = geteuid();
+	for (int32_t i = 0; i < count; i++) {
+		int32_t pid = list[i].kp_proc.p_pid;
+		if (!pid) continue;
+		out[i] = apple_usage(a, pid, uid == 0 || uid == list[i].kp_eproc.e_ucred.cr_uid, disk);
+	}
 }
 
 int32_t apple_args(int32_t pid, void *out, int32_t capacity) {
@@ -433,6 +512,6 @@ int32_t apple_args(int32_t pid, void *out, int32_t capacity) {
 
 uint64_t apple_graphics_memory(apple_t *a, int32_t pid) {
 	struct ledger_entry entries[MAX_LEDGER];
-	if (!read_ledger(pid, entries)) return 0;
+	if (!read_ledger(pid, entries, MAX(a->ledger.graphics, a->ledger.graphics_compressed))) return 0;
 	return entries[a->ledger.graphics].balance + entries[a->ledger.graphics_compressed].balance;
 }

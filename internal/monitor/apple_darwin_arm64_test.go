@@ -236,6 +236,39 @@ func TestAppleLiveProcesses(t *testing.T) {
 	}
 }
 
+func TestAppleProcessCountersAcrossTabs(t *testing.T) {
+	s := New()
+	defer s.Close()
+	pid := os.Getpid()
+	f, err := os.CreateTemp(t.TempDir(), "io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	written := s.Sample(Options{View: IOView}).IO[pid].Out
+	before := s.Sample(Options{})
+	spin(50 * time.Millisecond)
+	if _, err := f.Write(make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	disk := s.Sample(Options{View: IOView})
+	after := s.Sample(Options{})
+	if disk.IO[pid].Out <= written || before.IO != nil || after.IO != nil {
+		t.Fatalf("expected writes only on the I/O tab, written bytes: %d → %d", written, disk.IO[pid].Out)
+	}
+	p := disk.Processes[pid]
+	if !p.CPU.Valid || p.CPU.Value <= 0 || !p.Resident.Valid || p.Resident.Value < 1<<20 {
+		t.Fatalf("missing process counters on the I/O tab: %+v", p)
+	}
+	if !after.Processes[pid].CPU.Valid || p.CPUTime.Value < before.Processes[pid].CPUTime.Value+0.01 ||
+		p.CPUTime.Value > after.Processes[pid].CPUTime.Value {
+		t.Fatalf("CPU time across tabs: %v, %v, %v", before.Processes[pid].CPUTime, p.CPUTime, after.Processes[pid].CPUTime)
+	}
+}
+
 func TestAppleLiveHost(t *testing.T) {
 	s := New()
 	defer s.Close()

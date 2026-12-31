@@ -105,6 +105,10 @@ type Sampler struct {
 	hostBuf                  bytes.Buffer
 	netBuf                   []byte
 	pids                     []int
+	procMount                procMount
+	resume                   pidCursor
+	forks, threads           uint64
+	lastPID                  int
 	prevCPU                  []cpuHistory
 	cpuScan                  uint64
 	frequencies              []frequencySource
