@@ -1,6 +1,7 @@
 package monitor
 
 // #cgo LDFLAGS: -framework CoreFoundation -framework IOKit -lIOReport
+// #include <libproc.h>
 // #include "apple_darwin_arm64.h"
 import "C"
 
@@ -32,6 +33,14 @@ type AppleSampler struct {
 	procs                       map[int]*appleProcess
 	scan                        uint64
 	prevTime                    time.Time
+
+	// Scratch space for the next read. Snapshots and previous counters own their data.
+	procBuf                  []byte
+	pathBuf                  [C.PROC_PIDPATHINFO_MAXSIZE]byte
+	channelBuf               [C.MAX_CHANNELS]C.channel_t
+	clientBuf                [C.MAX_CLIENTS]C.client_t
+	cpuBuf                   [C.MAX_CPUS]C.cpu_t
+	smcTemps, hidTemps, fans [C.MAX_SENSORS]float64
 }
 
 func New() *AppleSampler {
@@ -161,12 +170,11 @@ func (s *AppleSampler) readGPU(snap *Snapshot, elapsed float64) {
 	g.addRates(channels, s.prevGPU, s.gpuClock, elapsed)
 	s.prevGPU = channels
 
-	var smc, hid, fans [C.MAX_SENSORS]float64
-	temps := C.apple_gpu_temps(s.c, (*C.double)(&smc[0]), C.MAX_SENSORS)
-	hidTemps := C.apple_hid_gpu_temps(s.c, (*C.double)(&hid[0]), C.MAX_SENSORS)
-	g.Temp = gpuTemp(smc[:temps], hid[:hidTemps])
-	if n := C.apple_fans(s.c, (*C.double)(&fans[0]), C.MAX_SENSORS); n > 0 {
-		g.FanRPM = Num(slices.Max(fans[:n]))
+	smc := C.apple_gpu_temps(s.c, (*C.double)(&s.smcTemps[0]), C.MAX_SENSORS)
+	hid := C.apple_hid_gpu_temps(s.c, (*C.double)(&s.hidTemps[0]), C.MAX_SENSORS)
+	g.Temp = gpuTemp(s.smcTemps[:smc], s.hidTemps[:hid])
+	if n := C.apple_fans(s.c, (*C.double)(&s.fans[0]), C.MAX_SENSORS); n > 0 {
+		g.FanRPM = Num(slices.Max(s.fans[:n]))
 	}
 	g.Memory.Total = Num(s.ram)
 	if used := C.apple_gpu_memory(s.c); used >= 0 {
@@ -193,10 +201,9 @@ type channel struct {
 }
 
 func (s *AppleSampler) readChannels(report C.int32_t, names *C.names_t) []channel {
-	var buf [C.MAX_CHANNELS]C.channel_t
-	out := make([]channel, C.apple_channels(s.c, report, &buf[0], names, C.MAX_CHANNELS))
+	out := make([]channel, C.apple_channels(s.c, report, &s.channelBuf[0], names, C.MAX_CHANNELS))
 	for i := range out {
-		c := &buf[i]
+		c := &s.channelBuf[i]
 		out[i] = channel{ticks: make([]int64, c.states), nanojoules: int64(c.nanojoules)}
 		for j := range out[i].ticks {
 			out[i].ticks[j] = int64(c.ticks[j])
@@ -270,10 +277,9 @@ type client struct {
 }
 
 func (s *AppleSampler) readClients() []client {
-	var buf [C.MAX_CLIENTS]C.client_t
-	out := make([]client, C.apple_clients(s.c, &buf[0], C.MAX_CLIENTS))
+	out := make([]client, C.apple_clients(s.c, &s.clientBuf[0], C.MAX_CLIENTS))
 	for i := range out {
-		c := &buf[i]
+		c := &s.clientBuf[i]
 		out[i] = client{uint64(c.id), int(c.pid), int64(c.nanoseconds)}
 	}
 	return out
@@ -296,11 +302,11 @@ func gpuShares(clients []client, prev map[uint64]int64, elapsed float64) map[int
 
 func (s *AppleSampler) readHost(snap *Snapshot) {
 	h := &snap.Host
-	var buf [C.MAX_CPUS]C.cpu_t
-	n := int(C.apple_cpus(s.c, &buf[0], C.MAX_CPUS))
+	n := int(C.apple_cpus(s.c, &s.cpuBuf[0], C.MAX_CPUS))
 	cpus := make([]cpuTimes, n+1) // The last one is the total.
 	for i := range n {
-		cpus[i] = cpuTimes{user: uint64(buf[i].user), nice: uint64(buf[i].nice), system: uint64(buf[i].system), idle: uint64(buf[i].idle)}
+		c := &s.cpuBuf[i]
+		cpus[i] = cpuTimes{user: uint64(c.user), nice: uint64(c.nice), system: uint64(c.system), idle: uint64(c.idle)}
 		cpus[n].user += cpus[i].user
 		cpus[n].nice += cpus[i].nice
 		cpus[n].system += cpus[i].system

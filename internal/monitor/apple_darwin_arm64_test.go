@@ -177,6 +177,32 @@ func spin(d time.Duration) {
 	}
 }
 
+func TestAppleProcessList(t *testing.T) {
+	// One entry cannot hold both launchd and this test process.
+	s := AppleSampler{procBuf: make([]byte, unix.SizeofKinfoProc)}
+	list, err := s.processList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) < 2 {
+		t.Fatalf("got %d processes after growing the buffer", len(list))
+	}
+
+	// Leave room for new processes and check that unused slots stay out of the list.
+	buf := make([]byte, 2*len(s.procBuf))
+	s.procBuf = buf
+	list, err = s.processList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &s.procBuf[0] != &buf[0] {
+		t.Fatal("replaced a buffer with room to spare")
+	}
+	if slots := len(buf) / unix.SizeofKinfoProc; len(list) < 2 || len(list) >= slots {
+		t.Fatalf("got %d processes in a buffer for %d", len(list), slots)
+	}
+}
+
 func TestAppleLiveProcesses(t *testing.T) {
 	s := New()
 	defer s.Close()
