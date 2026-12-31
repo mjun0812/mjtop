@@ -39,7 +39,7 @@ func (c canvas) fitCores(y int, h monitor.Host) coreGrid {
 	return coreGrid{rows, cols, digits, width}
 }
 
-// Request additional sysfs readings only if there is room to show them.
+// Request additional readings only if there is room to show them.
 func (c canvas) coreMeters(y int, h monitor.Host, grid coreGrid) monitor.CoreDetails {
 	const minBar, mhzWidth, tempWidth = 2, 8, 6
 	barWidth := grid.width - 6

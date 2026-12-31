@@ -66,11 +66,11 @@ func (v *view) chart(c canvas, y, height int, hostInHeader, withCores bool) int 
 	latest := v.history[v.snap.Time.Unix()%int64(len(v.history))].values
 	memColor := intensity(monitor.Metric{}, latest[vram])
 	gpuColor := intensity(latest[gpu], monitor.Metric{})
-	if c.w >= 67 {
-		c.put(mid, y-1, 1, "╪", plain)
-	} else {
-		c.put(mid, y-1, 1, "╤", plain)
+	join := "╪"
+	if c.w < 67 || v.mac && c.w < 100 {
+		join = "╤" // The devices have no column border here.
 	}
+	c.put(mid, y-1, 1, join, plain)
 	axis, last := y+height, y+2*height
 	for i := y; i <= last; i++ {
 		c.put(0, i, 1, "│", plain)

@@ -34,7 +34,11 @@ func (v *view) processes(c canvas, y int) {
 		room -= gap
 	}
 	// Keep at least a third for the host. An idle GPU needs just one row.
-	v.gpu.page = min(max(1, len(v.gpu.rows)), max(1, room*2/3))
+	limit := room * 2 / 3
+	if v.mac {
+		limit = room / 3 // Dozens of idle apps keep a connection to an Apple GPU.
+	}
+	v.gpu.page = min(max(1, len(v.gpu.rows)), max(1, limit))
 	v.host.page = max(1, room-v.gpu.page)
 
 	y = v.processTable(c, y, &v.gpu)
@@ -142,6 +146,9 @@ func (t *table) widths(w int) []int {
 		if w >= 100 {
 			virt, res, shr, cpuTime = 6, 6, 6, 9
 		}
+		if t.mac {
+			return []int{pid, user, nice, res, cpu, mem, cpuTime}
+		}
 		return []int{pid, user, pri, nice, virt, res, shr, 2, cpu, mem, cpuTime}
 	}
 
@@ -160,6 +167,9 @@ func (t *table) widths(w int) []int {
 		sm, cpu, mem = 4, 0, 0
 	case w < 46:
 		mem = 0
+	}
+	if t.mac {
+		return []int{pid, user, vram, max(5, sm), cpu, mem, age}
 	}
 	return []int{3, pid, user, vram, sm, bw, cpu, mem, age}
 }
@@ -249,7 +259,7 @@ func (r *processRow) fieldStyle(col column, user string) tcell.Style {
 			return dim
 		}
 		return r.color
-	case vramOrder, smOrder, bwOrder, timeOrder:
+	case vramOrder, smOrder, gpuTimeOrder, bwOrder, timeOrder:
 		if !r.metric(col).Valid {
 			return dim
 		}
@@ -392,7 +402,7 @@ func (t *table) command(c canvas, x, y int, r *processRow, base tcell.Style) {
 }
 
 func (r *processRow) field(col column, w int) string {
-	if r.gpu < 0 && (col == gpuOrder || col == vramOrder || col == smOrder || col == bwOrder) {
+	if r.gpu < 0 && (col == gpuOrder || col == vramOrder || col == smOrder || col == gpuTimeOrder || col == bwOrder) {
 		return "-"
 	}
 	switch col {

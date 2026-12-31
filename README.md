@@ -1,10 +1,12 @@
 # mjtop
 
-A terminal monitor for NVIDIA GPUs, CPU cores, and processes on Linux x86-64.
+A terminal monitor for GPUs, CPU cores, and processes. It runs on Linux x86-64 with NVIDIA GPUs and on Macs with Apple Silicon.
 
 ![mjtop showing two GPUs, 16 CPU cores, and both process tables](docs/screenshot.png)
 
 ## Install
+
+### Linux
 
 Download `mjtop-linux-amd64` and `SHA256SUMS` from the [latest release](https://github.com/mjun0812/mjtop/releases/latest) or use the GitHub CLI after signing in.
 
@@ -15,9 +17,30 @@ gh release download -R mjun0812/mjtop -p mjtop-linux-amd64 -p SHA256SUMS
 On the Linux host, run these commands in the download directory.
 
 ```sh
-sha256sum -c SHA256SUMS && install -Dm755 mjtop-linux-amd64 ~/.local/bin/mjtop
+sha256sum --ignore-missing -c SHA256SUMS && install -Dm755 mjtop-linux-amd64 ~/.local/bin/mjtop
 ~/.local/bin/mjtop
 ```
+
+### macOS
+
+Download `mjtop-darwin-arm64` and `SHA256SUMS` from the [latest release](https://github.com/mjun0812/mjtop/releases/latest) or use the GitHub CLI after signing in.
+
+```sh
+gh release download -R mjun0812/mjtop -p mjtop-darwin-arm64 -p SHA256SUMS
+```
+
+Run these commands in the download directory.
+
+```sh
+shasum -a 256 --ignore-missing -c SHA256SUMS && mkdir -p ~/.local/bin && install -m755 mjtop-darwin-arm64 ~/.local/bin/mjtop
+~/.local/bin/mjtop
+```
+
+The binary is not notarized, so macOS blocks it if you downloaded it with a browser. Allow it with `xattr -d com.apple.quarantine ~/.local/bin/mjtop`.
+
+mjtop doesn't need root. Without it, `CPU%` reads low for processes of other users, because macOS only gives root their exact CPU time.
+
+## Use
 
 Click a column header to sort. Use `Tab` to switch tables, `h` for help, and `q` to quit.
 

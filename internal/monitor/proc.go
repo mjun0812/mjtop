@@ -224,7 +224,7 @@ func (s *Sampler) readProcesses(snap *Snapshot, options Options) {
 			if kernelUser == "" {
 				var info syscall.Stat_t
 				if syscall.Stat(t.dir, &info) == nil {
-					kernelUser = s.lookup(info.Uid)
+					kernelUser = s.users.lookup(info.Uid)
 				}
 			}
 			if nameChanged || t.procMetadata != nil {
@@ -368,7 +368,7 @@ func (s *Sampler) readIdentity(t *procTicks, p *Process, fields ProcessFields, s
 		var info syscall.Stat_t
 		t.user = ""
 		if err := syscall.Stat(t.dir, &info); err == nil {
-			t.user = s.lookup(info.Uid)
+			t.user = s.users.lookup(info.Uid)
 			if t.hasMemory && shown && now >= t.nextCheck {
 				p.readDetails(t.dir, info.Uid, &s.hostBuf)
 				t.details, t.nextCheck = p.ProcessDetails, now+5
@@ -551,15 +551,17 @@ func firstFields(data []byte, dst [][]byte) bool {
 	return true
 }
 
-func (s *Sampler) lookup(uid uint32) string {
-	if name, ok := s.users[uid]; ok {
+type userNames map[uint32]string
+
+func (u userNames) lookup(uid uint32) string {
+	if name, ok := u[uid]; ok {
 		return name
 	}
 	name := strconv.FormatUint(uint64(uid), 10)
-	if u, err := user.LookupId(name); err == nil {
-		name = u.Username
+	if account, err := user.LookupId(name); err == nil {
+		name = account.Username
 	}
-	s.users[uid] = name
+	u[uid] = name
 	return name
 }
 
