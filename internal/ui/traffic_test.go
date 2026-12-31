@@ -44,8 +44,11 @@ func TestTrafficTabs(t *testing.T) {
 func TestTrafficHelp(t *testing.T) {
 	v := newView()
 	typeKeys(v, "h")
-	if text := render(t, simulation(t), v, 100, 40); !strings.Contains(text, "Network") || !strings.Contains(text, "I/O") {
-		t.Fatal(text)
+	text := render(t, simulation(t), v, 100, 40)
+	for _, want := range []string{"Network", "I/O", "Bytes per second; K/M/G are binary", "Need two samples on the tab"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %s\n%s", want, text)
+		}
 	}
 }
 
@@ -69,15 +72,136 @@ func TestTrafficHeaders(t *testing.T) {
 }
 
 func TestTrafficPlot(t *testing.T) {
+	screen := simulation(t)
 	v := newView()
 	s := fixture()
-	v.update(s)
+	check := func(label string, incoming, outgoing bool) {
+		t.Helper()
+		text := render(t, screen, v, 140, 50)
+		start, _ := findLine(t, text, label)
+		if label == "PROC READ" {
+			findLine(t, text, "PROC WRITE")
+		}
+		end, _ := findLine(t, text, "AVG GPU UTL")
+		axis := (start + end) / 2
+		lines := strings.Split(text, "\n")
+		for _, i := range []int{axis - 1, axis + 1} {
+			plot := strings.Split(lines[i], "│")[1]
+			hasDot := strings.ContainsFunc(plot, func(r rune) bool { return r > 0x2800 && r <= 0x28ff })
+			if hasDot != (i < axis && incoming || i > axis && outgoing) {
+				t.Fatalf("unexpected plot at row %d\n%s", i, text)
+			}
+		}
+	}
 	typeKeys(v, "2")
-	s.Time = s.Time.Add(time.Second)
+	s.IO = map[int]monitor.Transfer{310: {}}
 	v.update(s)
-	text := render(t, simulation(t), v, 140, 50)
-	if !strings.Contains(text, "PROC READ") || !strings.Contains(text, "PROC WRITE") || !strings.Contains(text, "AVG GPU UTL") {
-		t.Fatal(text)
+	s.Time = s.Time.Add(time.Second)
+	s.IO = map[int]monitor.Transfer{310: {In: 100, Out: 200}}
+	v.update(s)
+	check("PROC READ", true, true)
+	typeKeys(v, "3")
+	s.IO = nil
+	s.Time = s.Time.Add(time.Second)
+	s.Interfaces = map[string]monitor.Interface{"eth0": {}, "eth1": {}}
+	v.update(s)
+	s.Time = s.Time.Add(time.Second)
+	s.Interfaces = map[string]monitor.Interface{"eth0": {Transfer: monitor.Transfer{In: 100}}, "eth1": {Transfer: monitor.Transfer{Out: 200}}}
+	v.update(s)
+	check("eth0 RX", true, false)
+	press(v, tcell.KeyDown)
+	check("eth1 RX", false, true)
+	typeKeys(v, "2")
+	check("PROC READ", false, false)
+	typeKeys(v, "3")
+	check("eth0 RX", false, false)
+}
+
+func TestTrafficAddressWidth(t *testing.T) {
+	screen := simulation(t)
+	v := newView()
+	typeKeys(v, "3")
+	s := fixture()
+	s.Interfaces = map[string]monitor.Interface{
+		"eth0": {Address: netip.MustParseAddr("10.0.0.1")},
+		"eth1": {Address: netip.MustParseAddr("192.0.2.123")},
+		"eth2": {Address: netip.MustParseAddr("198.254.255.255")},
+	}
+	v.update(s)
+	for w := 27; w <= 100; w++ {
+		text := render(t, screen, v, w, 24)
+		for name, nic := range s.Interfaces {
+			addr := nic.Address.String()
+			_, line := findLine(t, text, name)
+			if strings.HasSuffix(line, addr) {
+				continue
+			}
+			if w >= 48 || !(strings.HasSuffix(line, "…") || w == 27 && strings.HasSuffix(line, "N/A")) {
+				t.Errorf("width %d: expected full %s or explicit omission, got %q", w, addr, line)
+			}
+		}
+	}
+}
+
+func TestTrafficColumnOrder(t *testing.T) {
+	screen := simulation(t)
+	v := newView()
+	s := fixture()
+	for _, tab := range []string{"2", "3"} {
+		typeKeys(v, tab)
+		s.IO = nil
+		s.Interfaces = nil
+		load := func(a, b, c monitor.Transfer) {
+			s.Time = s.Time.Add(time.Second)
+			if tab == "2" {
+				s.IO = map[int]monitor.Transfer{1: a, 310: b, 725: c}
+			} else {
+				s.Interfaces = map[string]monitor.Interface{"eth1": {Transfer: a}, "eth310": {Transfer: b}, "eth725": {Transfer: c}}
+			}
+			v.update(s)
+		}
+		load(monitor.Transfer{In: 19, Out: 5}, monitor.Transfer{In: 28, Out: 29}, monitor.Transfer{In: 5, Out: 18})
+		load(monitor.Transfer{In: 20, Out: 10}, monitor.Transfer{In: 30, Out: 30}, monitor.Transfer{In: 10, Out: 20})
+		want := []string{"eth1 DOWN 1B 5B 20B 10B", "eth310 DOWN 2B 1B 30B 30B", "eth725 DOWN 5B 2B 10B 20B"}
+		if tab == "2" {
+			want = []string{"1 root 1B 5B 6B 20B 10B", "310 mjun 2B 1B 3B 30B 30B", "725 alex 5B 2B 7B 10B 20B"}
+		}
+		text := strings.Join(strings.Fields(render(t, screen, v, 120, 42)), " ")
+		for _, row := range want {
+			if !strings.Contains(text, row) {
+				t.Fatalf("missing %s in %s", row, text)
+			}
+		}
+		for _, tc := range []struct {
+			io, network column
+			order       string
+		}{
+			{writeOrder, txOrder, "1 725 310"},
+			{readOrder, rxOrder, "725 310 1"},
+			{readTotal, rxTotal, "310 1 725"},
+			{writeTotal, txTotal, "310 725 1"},
+			{ioOrder, "", "725 1 310"},
+		} {
+			col := tc.io
+			if tab == "3" {
+				col = tc.network
+				if col == "" {
+					continue
+				}
+			}
+			v.host.sortBy(v.snap, col)
+			order := strings.Fields(tc.order)
+			for _, reverse := range []bool{false, true} {
+				lines := strings.Split(render(t, screen, v, 120, 42), "\n")[v.host.headerY+1:]
+				for i := range 3 {
+					if strings.TrimPrefix(strings.Fields(lines[i])[0], "eth") != order[i] {
+						t.Fatalf("%s reverse=%v: %v", col, reverse, lines[:3])
+					}
+				}
+				typeKeys(v, "I")
+				order[0], order[2] = order[2], order[0]
+			}
+		}
 	}
 }
 

@@ -170,7 +170,8 @@ func (t *table) widths(w int) []int {
 		if w >= 34 {
 			state = 5
 		}
-		if w >= 51 {
+		// Leave 15 cells for a full IPv4 address before adding both totals.
+		if w >= 64 {
 			total = 7
 		}
 		if w >= 77 {
@@ -333,6 +334,9 @@ func (v *view) processLine(c canvas, y int, t *table, widths []int, i int) {
 		text := "-"
 		if nic.Address.IsValid() {
 			text = nic.Address.String()
+			if len(text) > c.w-x {
+				text = "…"
+			}
 		}
 		c.put(x, y, c.w-x, text, base)
 		return
