@@ -3,6 +3,8 @@ package monitor
 import (
 	"bytes"
 	"context"
+	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"strconv"
@@ -20,17 +22,17 @@ func (u userNames) loadLocal() {
 			u[uid] = string(name)
 		}
 	}
-	uid := uint32(os.Getuid())
-	if name := os.Getenv("USER"); name != "" && u[uid] == "" {
-		u[uid] = name
-	}
 }
 
 func passwdEntry(line []byte) (uint32, []byte) {
 	name, rest, _ := bytes.Cut(line, []byte(":"))
 	_, rest, _ = bytes.Cut(rest, []byte(":"))
-	id, _, ok := bytes.Cut(rest, []byte(":"))
-	if !ok || len(name) == 0 || name[0] == '#' || name[0] == '+' || name[0] == '-' {
+	id, rest, _ := bytes.Cut(rest, []byte(":"))
+	gid, rest, _ := bytes.Cut(rest, []byte(":"))
+	if len(name) == 0 || name[0] == '#' || name[0] == '+' || name[0] == '-' || bytes.Count(rest, []byte(":")) < 2 {
+		return 0, nil
+	}
+	if _, err := strconv.ParseUint(string(gid), 10, 32); err != nil {
 		return 0, nil
 	}
 	uid, err := strconv.ParseUint(string(id), 10, 32)
@@ -47,14 +49,17 @@ func (s *Sampler) processUser(uid uint32) string {
 	// The numeric entry also deduplicates requests and caches negative results.
 	id := strconv.FormatUint(uint64(uid), 10)
 	s.users[uid] = id
-	s.lookup.pending = append(s.lookup.pending, id)
+	if s.lookup.pending == nil {
+		s.lookup.pending = make(userNames)
+	}
+	s.lookup.pending[uid] = id
 	return id
 }
 
 type userLookup struct {
-	pending []string
+	pending userNames
 	attr    syscall.SysProcAttr
-	done    chan []byte
+	done    chan userNames
 	cancel  context.CancelFunc
 }
 
@@ -63,45 +68,65 @@ func (l *userLookup) start() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	done := make(chan []byte, 1)
-	ids, attr := l.pending, l.attr
+	done := make(chan userNames, 1)
+	batch, attr := l.pending, l.attr
 	l.pending, l.done, l.cancel = nil, done, cancel
 	go func() {
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "getent", append([]string{"passwd"}, ids...)...)
-		// A getent wrapper can leave a child holding the output pipe open.
-		attr.Setpgid = true
-		cmd.SysProcAttr = &attr
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-		cmd.WaitDelay = 100 * time.Millisecond
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		err := cmd.Run()
-		// getent exits with 2 when only some of the requested keys exist.
-		if err != nil && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2) {
-			done <- nil
-			return
-		}
-		done <- out.Bytes()
+		done <- batch.resolve(ctx, attr)
 	}()
 }
 
+func (batch userNames) resolve(ctx context.Context, attr syscall.SysProcAttr) userNames {
+	args := make([]string, 1, len(batch)+1)
+	args[0] = "passwd"
+	for _, id := range batch {
+		args = append(args, id)
+	}
+	cmd := exec.CommandContext(ctx, "getent", args...)
+	attr.Setpgid = true
+	cmd.SysProcAttr = &attr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil
+	}
+	// Read before Wait so the group remains cancellable even if a wrapper
+	// exits first and leaves its child holding the pipe.
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		stdout.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	data, readErr := io.ReadAll(stdout)
+	err = cmd.Wait()
+	// getent exits with 2 when only some of the requested keys exist.
+	if readErr != nil || ctx.Err() != nil || (err != nil && cmd.ProcessState.ExitCode() != 2) {
+		return nil
+	}
+	for line := range bytes.Lines(data) {
+		uid, name := passwdEntry(line)
+		if _, requested := batch[uid]; requested && len(name) != 0 {
+			batch[uid] = string(name)
+		}
+	}
+	return batch
+}
+
 func (s *Sampler) applyUserNames() {
-	var data []byte
+	var names userNames
 	select {
-	case data = <-s.lookup.done:
+	case names = <-s.lookup.done:
 		s.lookup.done, s.lookup.cancel = nil, nil
 	default:
 		return
 	}
-	if len(data) == 0 {
+	if len(names) == 0 {
 		return
 	}
-	for line := range bytes.Lines(data) {
-		if uid, name := passwdEntry(line); len(name) != 0 {
-			s.users[uid] = string(name)
-		}
-	}
+	maps.Copy(s.users, names)
 	// Offscreen rows reuse metadata for five seconds. Update the cached
 	// strings between snapshots without another stat of every process.
 	for _, t := range s.prevTicks {

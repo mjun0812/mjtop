@@ -15,7 +15,7 @@ func New() *Sampler {
 		statLimit: statCacheLimit(),
 	}
 	s.tctlPath = findTctl("/sys/class/hwmon", s.cpuDir)
-	// The UI can exit before the sampling goroutine gets to Close.
+	// Stop getent if the monitor is killed without running Close.
 	s.lookup.attr.Pdeathsig = syscall.SIGKILL
 	s.gpuSource.init()
 	return s

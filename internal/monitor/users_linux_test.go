@@ -39,8 +39,37 @@ func waitForOwner(t *testing.T, ready func() bool) {
 	t.Fatal("owner lookup did not complete")
 }
 
+func TestProcessUsersCurrent(t *testing.T) {
+	s, uid, _ := ownerFixture(t, `echo "remote:x:$2:1::/:/bin/sh"`)
+	s.uid = uint32(os.Getuid())
+	t.Setenv("USER", "inherited-name")
+	// Run the same check as a local account and as a UID absent from passwd.
+	passwd, err := os.ReadFile("/etc/passwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "remote"
+	for line := range strings.Lines(string(passwd)) {
+		if fields := strings.Split(line, ":"); len(fields) == 7 && fields[2] == uid {
+			want = fields[0]
+			break
+		}
+	}
+	first := s.Sample(Options{Force: true})
+	if first.Processes[41].User != want && first.Processes[41].User != uid {
+		t.Fatalf("inherited an unrelated username: %q", first.Processes[41].User)
+	}
+	waitForOwner(t, func() bool {
+		snap := s.Sample(Options{})
+		return snap.User == want && snap.Processes[41].User == want
+	})
+}
+
 func TestProcessUsersBatch(t *testing.T) {
 	s, uid, dir := ownerFixture(t, `echo "remote:x:$OWNER:1::/:/bin/sh"
+echo "unrequested:x:123456789:1::/:/bin/sh"
+echo "badgid:x:987654321:abc::/:/bin/sh"
+echo "short:x:987654321:"
 exit 2`)
 	t.Setenv("OWNER", uid)
 	if err := os.Symlink(s.root+"/41", s.root+"/42"); err != nil {
@@ -58,6 +87,9 @@ exit 2`)
 		return snap.Processes[41].User == "remote" && snap.Processes[42].User == "remote"
 	})
 	for range 5 {
+		if got := s.processUser(123456789); got != "local" {
+			t.Fatalf("lookup replaced local owner: %q", got)
+		}
 		if got := s.processUser(987654321); got != "987654321" {
 			t.Fatalf("partial response replaced missing UID: %q", got)
 		}
@@ -132,20 +164,32 @@ exit 1`},
 }
 
 func TestProcessUsersCancel(t *testing.T) {
-	for _, force := range []bool{false, true} {
-		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
-			s, _, dir := ownerFixture(t, `/bin/sleep 2 &
-echo $$ > "$DIR/pid"
-wait`)
+	for _, tc := range []struct {
+		action string
+		force  bool
+	}{
+		{"wait", false},
+		{"wait", true},
+		{"exit 0", false},
+		{"exit 2", true},
+	} {
+		t.Run(fmt.Sprintf("%s/force=%t", tc.action, tc.force), func(t *testing.T) {
+			s, _, dir := ownerFixture(t, `/bin/sleep 8 &
+echo $$ $! > "$DIR/pids"
+`+tc.action)
 			s.Sample(Options{})
-			var pid int
+			var pid, child int
 			waitForOwner(t, func() bool {
-				data, _ := os.ReadFile(dir + "/pid")
-				pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
-				return pid > 0
+				data, _ := os.ReadFile(dir + "/pids")
+				_, err := fmt.Sscan(string(data), &pid, &child)
+				return err == nil
 			})
+			if tc.action != "wait" {
+				// The wrapper exits while its child still owns the output pipe.
+				waitForOwner(t, func() bool { return processStopped(pid) })
+			}
 			start := time.Now()
-			if force {
+			if tc.force {
 				s.Sample(Options{Force: true})
 			} else {
 				s.Close()
@@ -154,11 +198,26 @@ wait`)
 				t.Fatal("cancellation waited for the helper's child")
 			}
 			waitForOwner(t, func() bool { return syscall.Kill(pid, 0) == syscall.ESRCH })
+			waitForOwner(t, func() bool { return processStopped(child) })
 		})
 	}
 }
 
+func processStopped(pid int) bool {
+	// A container's PID 1 may not reap orphaned children.
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	return os.IsNotExist(err) || strings.Contains(string(data), "State:\tZ")
+}
+
 func TestProcessUsersRetry(t *testing.T) {
+	for _, applied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("applied=%t", applied), func(t *testing.T) {
+			testProcessUsersRetry(t, applied)
+		})
+	}
+}
+
+func testProcessUsersRetry(t *testing.T, applied bool) {
 	s, _, dir := ownerFixture(t, `
 case " $* " in
     *" 987654321 "*) ;;
@@ -174,10 +233,13 @@ fi`)
 	const id = 987654321
 	s.processUser(id)
 	s.Sample(Options{})
-	waitForOwner(t, func() bool {
+	waitForOwner(t, func() bool { return len(s.lookup.done) > 0 })
+	if applied {
 		s.Sample(Options{})
-		return s.processUser(id) == "original"
-	})
+		if got := s.processUser(id); got != "original" {
+			t.Fatalf("initial owner: %q", got)
+		}
+	}
 	s.Sample(Options{Force: true})
 	if got := s.processUser(id); got != "987654321" {
 		t.Fatalf("stale owner after refresh: %q", got)
