@@ -122,12 +122,29 @@ type CoreDetails struct {
 type Buffers struct {
 	Processes  map[int]Process
 	Cores      []Core
+	GPUs       []GPU
 	IO         map[int]Transfer
 	Interfaces map[string]Interface
 }
 
 func (s *Snapshot) Buffers() Buffers {
-	return Buffers{Processes: s.Processes, Cores: s.Host.Cores, IO: s.IO, Interfaces: s.Interfaces}
+	return Buffers{Processes: s.Processes, Cores: s.Host.Cores, GPUs: s.GPUs, IO: s.IO, Interfaces: s.Interfaces}
+}
+
+func (b Buffers) prepareGPUs(n int) []GPU {
+	if len(b.GPUs) != n {
+		b.GPUs = make([]GPU, n)
+	}
+	for i := range b.GPUs {
+		clients := b.GPUs[i].Clients
+		if clients == nil {
+			clients = make(map[int]Client)
+		}
+		clear(clients)
+		// Failed reads must not leave metrics from the previous use.
+		b.GPUs[i] = GPU{Clients: clients}
+	}
+	return b.GPUs
 }
 
 // ProcessFields selects extra offscreen reads needed to filter or sort a table.

@@ -57,7 +57,7 @@ func newScreen(tty tcell.Tty) (InteractiveScreen, error) {
 		}
 	}
 	s := &terminal{tty: tty, ti: ti, palette: make(map[tcell.Style]uint8)}
-	s.styleID(plain)
+	s.registerStyle(plain)
 	return s, nil
 }
 
@@ -86,6 +86,8 @@ type terminal struct {
 	w, h             int
 	cursorX, cursorY int
 	palette          map[tcell.Style]uint8
+	lastStyle        tcell.Style
+	lastID           uint8
 	styles           []string
 	prev, next       frame
 	buf              []byte
@@ -191,9 +193,22 @@ func (s *terminal) HideCursor()         { s.cursorX = -1 }
 func (s *terminal) ShowCursor(x, y int) { s.cursorX, s.cursorY = x, y }
 
 func (s *terminal) styleID(style tcell.Style) uint8 {
-	if id, ok := s.palette[style]; ok {
-		return id
+	// Plain is registered first. Plots often repeat one style for hundreds of cells.
+	if style == plain {
+		return 0
 	}
+	if style == s.lastStyle {
+		return s.lastID
+	}
+	id, ok := s.palette[style]
+	if !ok {
+		id = s.registerStyle(style)
+	}
+	s.lastStyle, s.lastID = style, id
+	return id
+}
+
+func (s *terminal) registerStyle(style tcell.Style) uint8 {
 	fg, bg, attrs := style.Decompose()
 	ti := s.ti
 	code := ti.AttrOff

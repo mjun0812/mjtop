@@ -17,45 +17,54 @@ import (
 )
 
 func (s *Sampler) readHost(snap *Snapshot) {
-	read := func(file string) string {
-		return string(readProcFile(&s.hostBuf, s.root+"/"+file))
+	read := func(file string) []byte {
+		return readProcFile(&s.hostBuf, s.root+"/"+file)
 	}
 	h := &snap.Host
-	s.readCPUs(readProcFile(&s.hostBuf, s.root+"/stat"), h)
+	s.readCPUs(read("stat"), h)
 	h.RAM, h.Swap = parseMemory(read("meminfo"))
-	uptime, _, _ := strings.Cut(read("uptime"), " ")
-	h.Uptime = decimal(uptime)
-	for i, v := range strings.Fields(read("loadavg")) {
+	uptime, _, _ := bytes.Cut(read("uptime"), []byte(" "))
+	h.Uptime = decimal(string(uptime))
+	i := 0
+	for v := range bytes.FieldsSeq(read("loadavg")) {
+		h.Load[i] = decimal(string(v))
+		i++
 		if i == len(h.Load) {
 			break
 		}
-		h.Load[i] = decimal(v)
 	}
 }
 
-func parseMemory(data string) (Memory, Memory) {
-	values := make(map[string]float64)
-	for line := range strings.SplitSeq(data, "\n") {
-		key, rest, _ := strings.Cut(line, ":")
-		switch key {
-		case "MemTotal", "MemAvailable", "SwapTotal", "SwapFree":
-			if v, err := strconv.ParseUint(strings.TrimSpace(strings.TrimSuffix(rest, "kB")), 10, 64); err == nil {
-				values[key] = float64(v) * 1024
-			}
+func parseMemory(data []byte) (Memory, Memory) {
+	var ram, available, swap, free Metric
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		key, rest, _ := bytes.Cut(line, []byte(":"))
+		var dst *Metric
+		switch string(key) {
+		case "MemTotal":
+			dst = &ram
+		case "MemAvailable":
+			dst = &available
+		case "SwapTotal":
+			dst = &swap
+		case "SwapFree":
+			dst = &free
+		default:
+			continue
+		}
+		field := bytes.TrimSpace(bytes.TrimSuffix(rest, []byte("kB")))
+		if v, ok := procUint(field); ok {
+			*dst = Num(float64(v) * 1024)
 		}
 	}
-	memory := func(total, free string) Memory {
-		n, ok := values[total]
-		if !ok {
-			return Memory{}
-		}
-		m := Memory{Total: Num(n)}
-		if v, ok := values[free]; ok {
-			m.Used = Num(n - v)
+	memory := func(total, unused Metric) Memory {
+		m := Memory{Total: total}
+		if total.Valid && unused.Valid {
+			m.Used = Num(total.Value - unused.Value)
 		}
 		return m
 	}
-	return memory("MemTotal", "MemAvailable"), memory("SwapTotal", "SwapFree")
+	return memory(ram, available), memory(swap, free)
 }
 
 func decimal(str string) Metric {

@@ -139,7 +139,7 @@ func (g *gpuSource) readGPUs(s *Snapshot, options Options) {
 		s.GPUError = "NVIDIA ioctl: " + g.initError.Error()
 		return
 	}
-	s.GPUs = make([]GPU, len(g.devices))
+	s.GPUs = options.Reuse.prepareGPUs(len(g.devices))
 	for i := range g.devices {
 		d := &g.devices[i]
 		dst := &s.GPUs[i]
@@ -269,7 +269,6 @@ type rmPIDInfo struct {
 }
 
 func (g *gpuSource) clients(d *rmGPU, dst *GPU) bool {
-	dst.Clients = make(map[int]Client)
 	complete := len(d.classes) > 0
 	batch := &g.pidInfo
 	batch.count = 0

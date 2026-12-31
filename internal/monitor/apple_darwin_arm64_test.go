@@ -122,11 +122,13 @@ func TestAppleGPUShares(t *testing.T) {
 		{id: 3, pid: 20, nanoseconds: 100 * ms}, // Opened after the previous sample.
 		{id: 4, pid: 30, nanoseconds: 50 * ms},  // Closed a queue that had used more.
 	}
-	got := gpuShares(clients, map[uint64]int64{1: 900 * ms, 2: 500 * ms, 4: 800 * ms}, 2)
+	got := make(map[int]Client)
+	gpuShares(got, clients, map[uint64]int64{1: 900 * ms, 2: 500 * ms, 4: 800 * ms}, 2)
 	if len(got) != 3 || !near(got[10].SM, 30) || !near(got[20].SM, 5) || !near(got[30].SM, 0) {
 		t.Errorf("got %+v, want 30%%, 5%% and 0%% for PIDs 10, 20 and 30", got)
 	}
-	first := gpuShares(clients, nil, 2)
+	first := make(map[int]Client)
+	gpuShares(first, clients, nil, 2)
 	if len(first) != 3 || first[10].SM.Valid || first[20].SM.Valid || first[30].SM.Valid {
 		t.Errorf("shares without an earlier sample: %+v", first)
 	}
@@ -460,6 +462,6 @@ func BenchmarkAppleSample(b *testing.B) {
 	options := Options{CoreDetails: CoreDetails{Frequency: true}}
 	for b.Loop() {
 		snap := s.Sample(options)
-		options.Reuse = Buffers{Processes: snap.Processes, Cores: snap.Host.Cores}
+		options.Reuse = snap.Buffers()
 	}
 }

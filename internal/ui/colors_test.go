@@ -315,7 +315,7 @@ func TestHtopMemoryUnits(t *testing.T) {
 		{0, "0"}, {99999, "99999"}, {100000, "97.6M"}, {100 * 1024, "100M"}, {9999 * 1024, "9999M"},
 		{10000 * 1024, "9.76G"}, {(12 << 20) + 610000, "12.5G"}, {1 << 30, "1024G"}, {10 << 30, "10.0T"},
 	} {
-		if got := processMemory(monitor.Num(float64(tc.kib) * 1024)); got != tc.text {
+		if got := string(appendProcessMemory(nil, monitor.Num(float64(tc.kib)*1024))); got != tc.text {
 			t.Errorf("%d KiB = %s, want %s", tc.kib, got, tc.text)
 		}
 	}
