@@ -1,6 +1,8 @@
 package monitor
 
 // #include <libproc.h>
+// #include <sys/param.h>
+// #include <sys/sysctl.h>
 // #include "apple_darwin_arm64.h"
 import "C"
 
@@ -14,13 +16,14 @@ import (
 )
 
 type appleProcess struct {
-	start, seen   uint64
-	cpuTime       Metric
-	comm, command string
+	start, seen uint64
+	cpuTime     Metric
+	comm        [C.MAXCOMLEN + 1]byte
+	command     string
 }
 
 func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed float64) {
-	list, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	list, err := s.processList()
 	if err != nil {
 		snap.HostProcessError = "Cannot list processes"
 		snap.Processes = nil
@@ -33,7 +36,6 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 	// Reading every command line takes several times as long as the rest of
 	// the sample, so only do that when a table is searched or sorted by it.
 	allCommands := options.Force || (options.HostFields|options.GPUFields)&ProcessCommand != 0
-	var path [C.PROC_PIDPATHINFO_MAXSIZE]byte
 	s.scan++
 	for i := range list {
 		info := &list[i]
@@ -42,7 +44,7 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 			continue // The kernel is its own parent, which would break the process tree.
 		}
 		start := info.Proc.P_starttime.Nano()
-		comm := unix.ByteSliceToString(info.Proc.P_comm[:])
+		comm := info.Proc.P_comm
 		t := s.procs[pid]
 		same := t != nil && t.start == uint64(start)
 		if !same {
@@ -50,7 +52,7 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 			s.procs[pid] = t
 		}
 		if !same || t.comm != comm || allCommands || options.VisiblePIDs[pid] {
-			t.comm, t.command = comm, readCommand(pid, comm, path[:])
+			t.comm, t.command = comm, readCommand(pid, comm[:], s.pathBuf[:])
 		}
 		p := Process{
 			PID: pid, PPID: int(info.Eproc.Ppid), Start: t.start, Nice: int(info.Proc.P_nice),
@@ -81,15 +83,37 @@ func (s *AppleSampler) readProcesses(snap *Snapshot, options Options, elapsed fl
 	}
 }
 
+// The list is valid until the next call. sysctl reports the required size
+// for a nil buffer and returns ENOMEM if the process table has outgrown it.
+func (s *AppleSampler) processList() ([]unix.KinfoProc, error) {
+	mib := [...]C.int{C.CTL_KERN, C.KERN_PROC, C.KERN_PROC_ALL}
+	for {
+		size := C.size_t(len(s.procBuf))
+		buf := unsafe.Pointer(unsafe.SliceData(s.procBuf))
+		if rc, err := C.sysctl(&mib[0], C.uint(len(mib)), buf, &size, nil, 0); rc != 0 {
+			if err != unix.ENOMEM {
+				return nil, err
+			}
+			s.procBuf = nil
+			continue
+		}
+		if buf == nil {
+			s.procBuf = make([]byte, size)
+			continue
+		}
+		return unsafe.Slice((*unix.KinfoProc)(buf), int(size)/unix.SizeofKinfoProc), nil
+	}
+}
+
 // The arguments of another user's process are private, but the path of its executable is not.
-func readCommand(pid int, comm string, path []byte) string {
+func readCommand(pid int, comm, path []byte) string {
 	if args, err := unix.SysctlRaw("kern.procargs2", pid); err == nil && len(args) > 4 {
 		return commandLine(args)
 	}
 	if n := C.proc_pidpath(C.int(pid), unsafe.Pointer(&path[0]), C.uint32_t(len(path))); n > 0 {
 		return cleanCommand(string(path[:n]))
 	}
-	return cleanCommand("[" + comm + "]")
+	return cleanCommand("[" + unix.ByteSliceToString(comm) + "]")
 }
 
 // commandLine joins the arguments in a KERN_PROCARGS2 record. It holds the argument count, the

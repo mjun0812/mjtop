@@ -279,7 +279,7 @@ int32_t apple_channels(apple_t *a, int32_t report, channel_t *out, names_t *name
 			out[i] = (channel_t){.nanojoules = nanojoules(channel)};
 			continue;
 		}
-		out[i].states = states;
+		out[i] = (channel_t){.states = states};
 		for (int32_t j = 0; j < states; j++) {
 			out[i].ticks[j] = IOReportStateGetResidency(channel, j);
 			if (names) CFStringGetCString(IOReportStateGetNameForIndex(channel, j), names[i].state[j], sizeof names[i].state[j], kCFStringEncodingUTF8);
